@@ -7,7 +7,7 @@ export type Pc = { id: string; name: string; url: string; hostId: string; apps: 
 export type Settings = {
   fps: number;
   mbps: number;
-  color: 'auto' | '420';
+  color: 'auto' | '444' | '420';
   capture: boolean;
   sensitivity: number;
   naturalScroll: boolean;

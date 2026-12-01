@@ -45,7 +45,12 @@ export async function probe() {
 
 export async function stream(pc: Pc, app: App): Promise<End> {
   const s = get().settings;
-  const chroma444 = s.color === 'auto' && (await probe()).ok;
+  // En automatico, solo por hardware: por software no llegaria a 60 fps.
+  let chroma444 = s.color === '444';
+  if (s.color === 'auto') {
+    const p = await probe();
+    chroma444 = p.ok && p.hardware;
+  }
   return Enlace.start({
     url: pc.url,
     hostId: pc.hostId,

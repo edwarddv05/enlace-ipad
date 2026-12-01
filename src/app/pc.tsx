@@ -122,8 +122,6 @@ export default function PcForm() {
             value={pin}
             onChangeText={setPin}
             placeholder={needsPin ? 'El que muestra el PC' : 'Sin cambios'}
-            secureTextEntry
-            textContentType="oneTimeCode"
             autoFocus={params.pin === '1'}
             onSubmitEditing={save}
           />

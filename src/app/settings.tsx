@@ -23,7 +23,9 @@ export default function SettingsScreen() {
   const result = !probe
     ? 'Se mide la primera vez que conectes.'
     : probe.ok
-      ? `Este iPad lo muestra (${probe.format}${probe.hardware ? ', por hardware' : ', por software'}).`
+      ? probe.hardware
+        ? 'Este iPad lo muestra por hardware: en automático se usa.'
+        : 'Este iPad solo lo muestra por software: en automático no se usa.'
       : probe.error
         ? `Este iPad no lo decodifica (${probe.error}).`
         : `Este iPad lo reduce a 4:2:0 (${probe.format}).`;
@@ -50,11 +52,12 @@ export default function SettingsScreen() {
             ]}
             onChange={(fps) => setSettings({ fps })}
           />
-          <Choice<'auto' | '420'>
+          <Choice<'auto' | '444' | '420'>
             title="Color"
             value={v.color}
             options={[
-              { label: '4:4:4 si se puede', value: 'auto' },
+              { label: 'Automático', value: 'auto' },
+            { label: '4:4:4', value: '444' },
               { label: '4:2:0', value: '420' },
             ]}
             onChange={(c) => setSettings({ color: c })}
