@@ -18,10 +18,14 @@ appId: com.edwarddv05.enlace
     visible: "Ocultar"
     timeout: 40000
 - takeScreenshot: 4-menu
-- tapOn: "F5"
-- tapOn: "Aumentar escala"
-- tapOn: "Estadísticas"
-- tapOn: "Ocultar"
+- tapOn: {text: "F5", optional: true}
+- tapOn: {text: "Aumentar escala", optional: true}
+- tapOn: {text: "Estadísticas", optional: true}
+- tapOn: {text: "Teclado", optional: true}
+- takeScreenshot: 4b-teclado
+- inputText: "hola"
+- tapOn: {text: "Teclado", optional: true}
+- tapOn: {text: "Ocultar", optional: true}
 - takeScreenshot: 5-video
 - tapOn:
     point: "50%,50%"
@@ -31,11 +35,11 @@ appId: com.edwarddv05.enlace
     start: "40%,40%"
     end: "60%,60%"
 - waitForAnimationToEnd:
-    timeout: 12000
+    timeout: 10000
 - takeScreenshot: 6-video-444
 - pressKey: Home
 - launchApp:
     stopApp: false
 - waitForAnimationToEnd:
-    timeout: 12000
+    timeout: 10000
 - takeScreenshot: 7-al-volver

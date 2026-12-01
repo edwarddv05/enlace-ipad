@@ -10,25 +10,36 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: app
+        with:
+          path: app
+          key: sim-${{ hashFiles('src/**', 'modules/**', 'assets/**', 'package-lock.json', 'app.json') }}
       - uses: actions/setup-node@v4
+        if: steps.app.outputs.cache-hit != 'true'
         with:
           node-version: 22
           cache: npm
       - run: npm ci
+        if: steps.app.outputs.cache-hit != 'true'
       - run: bash scripts/webrtc.sh
+        if: steps.app.outputs.cache-hit != 'true'
       - run: npx expo prebuild -p ios --no-install
+        if: steps.app.outputs.cache-hit != 'true'
         env:
           CI: 1
           EXPO_NO_TELEMETRY: 1
       - run: pod install
+        if: steps.app.outputs.cache-hit != 'true'
         working-directory: ios
       - name: Compilar para el simulador
+        if: steps.app.outputs.cache-hit != 'true'
         run: |
           W=$(ls -d ios/*.xcworkspace | head -1)
           xcodebuild -workspace "$W" -scheme "$(basename "$W" .xcworkspace)" -configuration Release -sdk iphonesimulator \
             -destination 'generic/platform=iOS Simulator' -derivedDataPath build ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO \
             build > build.log 2>&1 || { grep -E "error:|fatal|BUILD FAILED" build.log | sort -u | head -60; tail -30 build.log; exit 1; }
-          ls -d build/Build/Products/Release-iphonesimulator/Enlace.app
+          mkdir -p app && cp -R build/Build/Products/Release-iphonesimulator/Enlace.app app/
       - name: Probar
         run: |
           mkdir -p out && cd out
@@ -42,7 +53,7 @@ jobs:
           print(d[-1]['udid'])")
           xcrun simctl boot "$ID" && xcrun simctl bootstatus "$ID" -b > /dev/null
           xcrun simctl keychain "$ID" add-root-cert cert.pem
-          xcrun simctl install "$ID" ../build/Build/Products/Release-iphonesimulator/Enlace.app
+          xcrun simctl install "$ID" ../app/Enlace.app
           (xcrun simctl spawn "$ID" log stream --style compact --predicate 'process == "Enlace"' > app.log 2>&1 &)
           curl -fsSL https://get.maestro.mobile.dev | MAESTRO_VERSION= bash > /dev/null
           export PATH="$HOME/.maestro/bin:$PATH" MAESTRO_CLI_NO_ANALYTICS=1

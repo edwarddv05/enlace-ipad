@@ -57,7 +57,7 @@ export default function SettingsScreen() {
             value={v.color}
             options={[
               { label: 'Automático', value: 'auto' },
-            { label: '4:4:4', value: '444' },
+              { label: '4:4:4', value: '444' },
               { label: '4:2:0', value: '420' },
             ]}
             onChange={(c) => setSettings({ color: c })}

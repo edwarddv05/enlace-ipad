@@ -67,6 +67,7 @@ export function Row(props: {
   return (
     <Pressable
       accessibilityRole="button"
+      accessibilityLabel={props.detail ? `${props.title}, ${props.detail}` : props.title}
       disabled={props.disabled}
       onPress={props.onPress}
       style={({ pressed }) => [s.row, pressed && { backgroundColor: color.pressed }, props.disabled && { opacity: 0.4 }]}>
