@@ -1,0 +1,23 @@
+name: swift
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/webrtc.sh
+      - name: Tipos (iOS)
+        run: |
+          cp -R modules/enlace/ios/Frameworks/WebRTC.xcframework/ios-arm64/WebRTC.framework "$RUNNER_TEMP/"
+          xcrun -sdk iphoneos swiftc -typecheck -swift-version 5 -target arm64-apple-ios17.0 -F "$RUNNER_TEMP" \
+            modules/enlace/ios/Core/*.swift modules/enlace/ios/Stream/*.swift
+      - name: Pruebas
+        if: always()
+        run: |
+          mkdir -p swift-tests/Sources
+          cp -R modules/enlace/ios/Core swift-tests/Sources/Core
+          cd swift-tests && swift test

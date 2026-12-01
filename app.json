@@ -1,25 +1,32 @@
 {
   "expo": {
-    "name": "enlace-ipad",
+    "name": "Enlace",
     "slug": "enlace-ipad",
     "version": "1.0.0",
-    "orientation": "portrait",
+    "scheme": "enlace",
+    "orientation": "default",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
+    "userInterfaceStyle": "automatic",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.edwarddv05.enlace",
+      "infoPlist": {
+        "NSLocalNetworkUsageDescription": "Para conectarse directamente con tu PC cuando está en la misma red.",
+        "UIApplicationSupportsIndirectInputEvents": true,
+        "ITSAppUsesNonExemptEncryption": false
+      }
     },
-    "android": {
-      "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./assets/android-icon-foreground.png",
-        "backgroundImage": "./assets/android-icon-background.png",
-        "monochromeImage": "./assets/android-icon-monochrome.png"
-      },
-      "predictiveBackGestureEnabled": false
-    },
-    "web": {
-      "favicon": "./assets/favicon.png"
-    }
+    "plugins": [
+      "expo-router",
+      "expo-status-bar",
+      [
+        "expo-build-properties",
+        {
+          "ios": {
+            "deploymentTarget": "17.0"
+          }
+        }
+      ]
+    ]
   }
 }

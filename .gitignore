@@ -39,3 +39,7 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# descargado por scripts/webrtc.sh
+modules/enlace/ios/Frameworks/
+.claude/

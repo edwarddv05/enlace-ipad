@@ -1,0 +1,43 @@
+name: ipa
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: bash scripts/webrtc.sh
+      - run: npx expo prebuild -p ios --no-install
+        env:
+          CI: 1
+          EXPO_NO_TELEMETRY: 1
+      - run: pod install
+        working-directory: ios
+      - name: Compilar sin firma
+        run: |
+          set -o pipefail
+          W=$(ls -d ios/*.xcworkspace | head -1)
+          S=$(basename "$W" .xcworkspace)
+          xcodebuild -workspace "$W" -scheme "$S" -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= COMPILER_INDEX_STORE_ENABLE=NO \
+            build > build.log 2>&1 || { grep -E "error:|fatal|BUILD FAILED" build.log | sort -u | head -60; tail -30 build.log; exit 1; }
+          A=$(ls -d build/Build/Products/Release-iphoneos/*.app | head -1)
+          mkdir Payload && cp -R "$A" Payload/
+          ls Payload/*.app Payload/*.app/Frameworks
+          plutil -p Payload/*.app/Info.plist
+          zip -qry Enlace.ipa Payload
+          ls -la Enlace.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Enlace
+          path: Enlace.ipa
+          retention-days: 7
+          compression-level: 0

@@ -1,0 +1,261 @@
+import QuartzCore
+import UIKit
+
+/// Lo que esta pulsado y lo que se le dice al PC. Solo en el hilo principal.
+final class Input {
+  var send: (([String: Any]) -> Void)?
+  /// El host sincroniza el portapapeles.
+  var clipboard = false
+  private var held: [(usage: Int, msg: [String: Any])] = []
+  private var buttons = Set<Int>()
+  private var lastBeatHeld = false
+  private var beat: Timer?
+  private var repeatTimer: Timer?
+  private var repeating: Int?
+  private var underMeta = Set<Int>()
+  /// Teclas cuyo soltado ya se envio o no debe enviarse.
+  private var swallow = Set<Int>()
+  private var pasteSeen: Int?
+  private var dx = 0.0, dy = 0.0, wx = 0.0, wy = 0.0
+
+  func begin() {
+    emit(["type": "locksync", "numLock": true, "capsLock": false, "scrollLock": false])
+    state(force: true)
+    let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.state() }
+    RunLoop.main.add(t, forMode: .common)
+    beat = t
+  }
+
+  func end() {
+    beat?.invalidate()
+    beat = nil
+    stopRepeat()
+  }
+
+  private func emit(_ o: [String: Any]) { send?(o) }
+
+  private func has(_ u: [Int]) -> Bool { held.contains { u.contains($0.usage) } }
+  func isHeld(_ u: Int) -> Bool { has([u]) }
+  var mods: Mods { Mods(ctrl: has(Keys.ctrl), shift: has(Keys.shift), alt: has(Keys.alt), meta: has(Keys.meta)) }
+
+  private func flags(_ m: Mods) -> [String: Any] { ["ctrlKey": m.ctrl, "shiftKey": m.shift, "altKey": m.alt, "metaKey": m.meta] }
+
+  // MARK: - Teclado
+
+  /// Pulsacion fisica. false = atajo de la app, no va al PC.
+  func down(_ usage: Int, text: String) {
+    guard let k = Keys.table[usage], !isHeld(usage), !swallow.contains(usage) else { return }
+    let m = mods
+    if usage == 0x39 { return tap(usage) }  // Bloq Mayus no tiene soltado fiable en iPadOS.
+    if m.meta && !m.ctrl && !m.alt && !m.shift {
+      if usage == 0x37 {  // ⌘. = Esc, como en todo iPadOS.
+        swallow.insert(usage)
+        return withoutMods { self.tap(0x29) }
+      }
+      if usage == 0x06 && clipboard {
+        swallow.insert(usage)
+        return withoutMods { self.chord([0xe0], 0x06) }
+      }
+      if usage == 0x19 && clipboard {
+        swallow.insert(usage)
+        releaseMods()
+        return paste(injectCtrl: true)
+      }
+    }
+    if usage == 0x19, clipboard, m.ctrl, !m.alt, !m.meta, !m.shift, pasteboardIsNew {
+      swallow.insert(usage)
+      return paste(injectCtrl: false)
+    }
+    let t = Keys.typed(k, text: text, mods: m, leftAlt: isHeld(0xe2) && !isHeld(0xe6))
+    var next = m
+    if Keys.ctrl.contains(usage) { next.ctrl = true }
+    if Keys.shift.contains(usage) { next.shift = true }
+    if Keys.alt.contains(usage) { next.alt = true }
+    if Keys.meta.contains(usage) { next.meta = true }
+    let msg = message(k, t)
+    held.append((usage, msg))
+    press(msg, next)
+    if m.meta && !Keys.isModifier(usage) { underMeta.insert(usage) }
+    if !Keys.isModifier(usage) { startRepeat(usage) }
+  }
+
+  private func message(_ k: KeyInfo, _ t: Keys.Typed) -> [String: Any] {
+    [
+      "keyCode": k.vk, "code": k.code, "key": t.char ?? k.code, "char": t.char as Any? ?? NSNull(), "nonUs": t.nonUs, "dead": false, "hold": false,
+      "gaming": false, "altGraph": t.altGraph,
+    ]
+  }
+
+  private func press(_ msg: [String: Any], _ m: Mods) {
+    emit(msg.merging(flags(m)) { $1 }.merging(["type": "keydown"]) { $1 })
+  }
+
+  func up(_ usage: Int) {
+    swallow.remove(usage)
+    if repeating == usage { stopRepeat() }
+    underMeta.remove(usage)
+    guard let i = held.firstIndex(where: { $0.usage == usage }) else { return }
+    let msg = held.remove(at: i).msg
+    emit(msg.merging(flags(mods)) { $1 }.merging(["type": "keyup"]) { $1 })
+    // Con ⌘ pulsada iPadOS puede no avisar de que se solto otra tecla.
+    if Keys.meta.contains(usage) { underMeta.forEach { up($0) } }
+  }
+
+  func releaseAll() {
+    stopRepeat()
+    held.reversed().forEach { up($0.usage) }
+    buttons.forEach { button($0, false) }
+    swallow = []
+    underMeta = []
+    state(force: true)
+  }
+
+  private func releaseMods() { held.filter { Keys.isModifier($0.usage) }.reversed().forEach { up($0.usage) } }
+
+  /// Suelta los modificadores, actua y los vuelve a poner.
+  func withoutMods(_ f: () -> Void) {
+    let was = held.filter { Keys.isModifier($0.usage) }
+    releaseMods()
+    f()
+    // ⌘ no se repone: dejaria Win pulsada detras del atajo.
+    was.filter { !Keys.meta.contains($0.usage) }.forEach { down($0.usage, text: "") }
+  }
+
+  func tap(_ usage: Int) {
+    guard let k = Keys.table[usage] else { return }
+    let m = message(k, Keys.Typed()), f = flags(mods)
+    emit(m.merging(f) { $1 }.merging(["type": "keydown"]) { $1 })
+    emit(m.merging(f) { $1 }.merging(["type": "keyup"]) { $1 })
+  }
+
+  func chord(_ mods: [Int], _ usage: Int) {
+    mods.forEach { down($0, text: "") }
+    tap(usage)
+    mods.reversed().forEach { up($0) }
+  }
+
+  /// El paso de escala de EscalaPantalla en el PC.
+  func scale(_ dir: Int) { withoutMods { chord([0xe0, 0xe2, 0xe1], dir > 0 ? 0x69 : 0x68) } }
+
+  func secureAttention() { emit(["type": "secureattention"]) }
+
+  func text(_ s: String) {
+    var run = ""
+    func flush() {
+      if !run.isEmpty { emit(["type": "textinput", "text": run]) }
+      run = ""
+    }
+    for c in s {
+      if c == "\n" || c == "\r\n" {
+        flush()
+        tap(0x28)
+      } else {
+        run.append(c)
+      }
+    }
+    flush()
+  }
+
+  // Nada repite una tecla inyectada: la repeticion sale de aqui.
+  private func startRepeat(_ usage: Int) {
+    stopRepeat()
+    repeating = usage
+    schedule(0.4)
+  }
+
+  private func schedule(_ delay: Double) {
+    let t = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+      guard let self, let u = self.repeating, let h = self.held.first(where: { $0.usage == u }) else { return }
+      self.press(h.msg, self.mods)
+      self.schedule(0.033)
+    }
+    RunLoop.main.add(t, forMode: .common)
+    repeatTimer = t
+  }
+
+  private func stopRepeat() {
+    repeatTimer?.invalidate()
+    repeatTimer = nil
+    repeating = nil
+  }
+
+  // MARK: - Portapapeles
+
+  /// changeCount no lee el contenido: iPadOS solo pregunta al leerlo.
+  private var pasteboardIsNew: Bool { UIPasteboard.general.hasStrings && UIPasteboard.general.changeCount != pasteSeen }
+
+  private func paste(injectCtrl: Bool) {
+    let t = pasteboardIsNew ? UIPasteboard.general.string ?? "" : ""
+    pasteSeen = UIPasteboard.general.changeCount
+    emit(["type": "clipboardpaste", "text": String(t.prefix(100_000)), "injectCtrl": injectCtrl])
+  }
+
+  func hostCopied(_ t: String) {
+    guard !t.isEmpty else { return }
+    UIPasteboard.general.string = t
+    pasteSeen = UIPasteboard.general.changeCount
+  }
+
+  // MARK: - Mouse
+
+  func move(dx x: Double, dy y: Double) {
+    dx += x
+    dy += y
+    let ix = dx.rounded(.towardZero), iy = dy.rounded(.towardZero)
+    guard ix != 0 || iy != 0 else { return }
+    dx -= ix
+    dy -= iy
+    emit(["type": "mousemove", "dx": Int(ix), "dy": Int(iy)])
+  }
+
+  func move(to p: CGPoint, in s: CGSize) {
+    guard s.width > 1, s.height > 1 else { return }
+    let w = Int(s.width.rounded()), h = Int(s.height.rounded())
+    emit([
+      "type": "mousemove", "x": min(max(Int(p.x.rounded()), 0), w - 1), "y": min(max(Int(p.y.rounded()), 0), h - 1), "referenceWidth": w,
+      "referenceHeight": h,
+    ])
+  }
+
+  func button(_ b: Int, _ down: Bool) {
+    guard down != buttons.contains(b) else { return }
+    if down { buttons.insert(b) } else { buttons.remove(b) }
+    emit(["type": down ? "mousedown" : "mouseup", "button": b, "hold": false])
+  }
+
+  func click(_ b: Int) {
+    button(b, true)
+    button(b, false)
+  }
+
+  func wheel(x: Double, y: Double) {
+    wx += x
+    wy += y
+    let ix = wx.rounded(.towardZero), iy = wy.rounded(.towardZero)
+    wx -= ix
+    wy -= iy
+    if iy != 0 { emit(["type": "mousewheel", "delta": Int(iy)]) }
+    if ix != 0 { emit(["type": "mousehwheel", "delta": Int(ix)]) }
+  }
+
+  // MARK: - Latido
+
+  /// Lo que sigue pulsado: el host suelta lo que no aparezca aqui.
+  private func state(force: Bool = false) {
+    let has = !held.isEmpty || !buttons.isEmpty
+    guard force || has || lastBeatHeld else { return }
+    lastBeatHeld = has
+    let f = flags(mods)
+    let keys = held.map { h -> [String: Any] in
+      var k = f
+      for n in ["keyCode", "code", "char", "nonUs", "dead", "hold", "gaming"] { k[n] = h.msg[n] }
+      k["chord"] = false
+      k["altGrCtrl"] = false
+      return k
+    }
+    emit([
+      "type": "inputstate", "keys": keys, "buttons": buttons.reduce(0) { $0 | 1 << ($1 - 1) }, "buttonsHold": false,
+      "t": Int(CACurrentMediaTime() * 1000),
+    ])
+  }
+}
