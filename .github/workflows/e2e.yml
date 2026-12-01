@@ -51,7 +51,9 @@ jobs:
           maestro --udid "$ID" test ../e2e/ajustes.yaml || echo FALLO ajustes
           rm -rf v key.pem cert.pem
           cp -R ~/Library/Logs/DiagnosticReports/Enlace* . 2>/dev/null || true
-          cat host.log; grep -E "Enlace\]|error|fatal|crash" app.log | head -40
+          cp -R ~/.maestro/tests maestro 2>/dev/null || true
+          find .. -maxdepth 2 -name '[0-9]-*.png' -exec cp {} . \; 2>/dev/null || true
+          cat host.log; grep -F "[Enlace]" app.log | head -40
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -1,3 +1,4 @@
+import { router } from 'expo-router';
 import { SymbolView, type SFSymbol } from 'expo-symbols';
 import { Children, type ReactNode } from 'react';
 import { PlatformColor, Pressable, StyleSheet, Text, View } from 'react-native';
@@ -13,6 +14,16 @@ export const color = {
   tint: PlatformColor('systemBlue'),
   red: PlatformColor('systemRed'),
 };
+
+export function HeaderButton({ icon, label, onPress }: { icon: SFSymbol; label: string; onPress: () => void }) {
+  return (
+    <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onPress} style={s.header}>
+      <SymbolView name={icon} size={20} tintColor={color.tint} />
+    </Pressable>
+  );
+}
+
+export const closeButton = () => <HeaderButton icon="xmark" label="Cerrar" onPress={() => router.back()} />;
 
 export function Section({ title, footer, children }: { title?: string; footer?: string; children: ReactNode }) {
   const rows = Children.toArray(children);
@@ -93,6 +104,7 @@ export function Choice<T extends string | number>(props: {
 }
 
 const s = StyleSheet.create({
+  header: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   section: { width: '100%', maxWidth: 640, alignSelf: 'center', gap: 8 },
   title: { color: color.second, fontSize: 15, fontWeight: '600', paddingHorizontal: 16 },
   group: { backgroundColor: color.cell, borderRadius: 20, borderCurve: 'continuous', overflow: 'hidden' },

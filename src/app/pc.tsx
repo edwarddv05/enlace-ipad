@@ -1,17 +1,19 @@
 import { router, Stack, useLocalSearchParams } from 'expo-router';
-import { useState } from 'react';
-import { ActivityIndicator, Alert, Platform, ScrollView, StyleSheet, Text, TextInput, type TextInputProps, View } from 'react-native';
+import { type ComponentRef, useRef, useState } from 'react';
+import { ActivityIndicator, Alert, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, type TextInputProps } from 'react-native';
 
 import Enlace from '../../modules/enlace';
 import { errorText, withCertificate } from '../lib/connect';
 import { get, removePc, savePc } from '../lib/store';
-import { color, Row, Section } from '../lib/ui';
+import { closeButton, color, Row, Section } from '../lib/ui';
 
 function Field({ label, ...props }: { label: string } & TextInputProps) {
+  const input = useRef<ComponentRef<typeof TextInput>>(null);
   return (
-    <View style={s.field}>
+    <Pressable accessible={false} style={s.field} onPress={() => input.current?.focus()}>
       <Text style={s.label}>{label}</Text>
       <TextInput
+        ref={input}
         accessibilityLabel={label}
         autoCapitalize="none"
         autoCorrect={false}
@@ -21,7 +23,7 @@ function Field({ label, ...props }: { label: string } & TextInputProps) {
         style={s.input}
         {...props}
       />
-    </View>
+    </Pressable>
   );
 }
 
@@ -100,12 +102,11 @@ export default function PcForm() {
 
   return (
     <>
-      <Stack.Screen options={{ title: pc ? pc.name : 'Añadir PC' }} />
+      <Stack.Screen options={{ title: pc ? pc.name : 'Añadir PC', headerLeft: closeButton }} />
       <ScrollView
         style={{ backgroundColor: color.page }}
         contentInsetAdjustmentBehavior="automatic"
         keyboardShouldPersistTaps="handled"
-        automaticallyAdjustKeyboardInsets
         contentContainerStyle={s.page}>
         <Section footer={moved && pc ? 'Al cambiar la dirección hace falta el PIN otra vez.' : undefined}>
           <Field

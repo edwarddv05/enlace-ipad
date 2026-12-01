@@ -1,23 +1,15 @@
 import { router, Stack } from 'expo-router';
-import { SymbolView, type SFSymbol } from 'expo-symbols';
+import { SymbolView } from 'expo-symbols';
 import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, AppState, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import type { App } from '../../modules/enlace';
 import { errorText, stream } from '../lib/connect';
 import { type Pc, useStore } from '../lib/store';
-import { color, Row, Section } from '../lib/ui';
+import { color, HeaderButton, Row, Section } from '../lib/ui';
 
 const edit = (id?: string, pin?: boolean) =>
   router.push({ pathname: '/pc', params: { ...(id ? { id } : {}), ...(pin ? { pin: '1' } : {}) } });
-
-function HeaderButton({ icon, label, onPress }: { icon: SFSymbol; label: string; onPress: () => void }) {
-  return (
-    <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onPress} style={s.header}>
-      <SymbolView name={icon} size={22} tintColor={color.tint} />
-    </Pressable>
-  );
-}
 
 export default function Home() {
   const { ready, pcs } = useStore();
@@ -110,7 +102,6 @@ export default function Home() {
 const s = StyleSheet.create({
   page: { padding: 20, gap: 32, flexGrow: 1 },
   headers: { flexDirection: 'row' },
-  header: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   empty: { flex: 1, minHeight: 360, alignItems: 'center', justifyContent: 'center', gap: 10 },
   emptyTitle: { color: color.label, fontSize: 22, fontWeight: '600', marginTop: 8 },
   emptyText: { color: color.second, fontSize: 17, textAlign: 'center', maxWidth: 380 },
