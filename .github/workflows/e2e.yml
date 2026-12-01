@@ -28,6 +28,7 @@ jobs:
           xcodebuild -workspace "$W" -scheme "$(basename "$W" .xcworkspace)" -configuration Release -sdk iphonesimulator \
             -destination 'generic/platform=iOS Simulator' -derivedDataPath build ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO \
             build > build.log 2>&1 || { grep -E "error:|fatal|BUILD FAILED" build.log | sort -u | head -60; tail -30 build.log; exit 1; }
+          ls -d build/Build/Products/Release-iphonesimulator/Enlace.app
       - name: Probar
         run: |
           mkdir -p out && cd out
@@ -41,15 +42,15 @@ jobs:
           print(d[-1]['udid'])")
           xcrun simctl boot "$ID" && xcrun simctl bootstatus "$ID" -b > /dev/null
           xcrun simctl keychain "$ID" add-root-cert cert.pem
-          xcrun simctl install "$ID" ../build/Build/Products/Release-iphonesimulator/*.app
+          xcrun simctl install "$ID" ../build/Build/Products/Release-iphonesimulator/Enlace.app
           (xcrun simctl spawn "$ID" log stream --style compact --predicate 'process == "Enlace"' > app.log 2>&1 &)
           curl -fsSL https://get.maestro.mobile.dev | MAESTRO_VERSION= bash > /dev/null
           export PATH="$HOME/.maestro/bin:$PATH" MAESTRO_CLI_NO_ANALYTICS=1
           maestro --udid "$ID" test ../e2e/flow.yaml || echo FALLO flujo
           xcrun simctl io "$ID" screenshot fin.png
           maestro --udid "$ID" test ../e2e/ajustes.yaml || echo FALLO ajustes
-          cp -R ~/Library/Logs/DiagnosticReports/Enlace* . 2>/dev/null || true
           rm -rf v key.pem cert.pem
+          cp -R ~/Library/Logs/DiagnosticReports/Enlace* . 2>/dev/null || true
           cat host.log; grep -E "Enlace\]|error|fatal|crash" app.log | head -40
       - uses: actions/upload-artifact@v4
         if: always()

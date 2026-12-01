@@ -1,5 +1,5 @@
 Pod::Spec.new do |s|
-  s.name           = 'Enlace'
+  s.name           = 'EnlaceNative'
   s.version        = '1.0.0'
   s.summary        = 'Cliente nativo de MoonlightWeb'
   s.author         = 'Enlace'
