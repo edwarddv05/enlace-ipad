@@ -1,0 +1,41 @@
+appId: com.edwarddv05.enlace
+---
+- launchApp
+- takeScreenshot: 1-vacio
+- tapOn: "Añadir PC"
+- tapOn: "Dirección"
+- inputText: "localhost:8443"
+- tapOn: "PIN"
+- inputText: "1234"
+- takeScreenshot: 2-formulario
+- tapOn: "Emparejar"
+- extendedWaitUntil:
+    visible: "Escritorio"
+    timeout: 20000
+- takeScreenshot: 3-lista
+- tapOn: "Escritorio"
+- extendedWaitUntil:
+    visible: "Ocultar"
+    timeout: 40000
+- takeScreenshot: 4-menu
+- tapOn: "F5"
+- tapOn: "Aumentar escala"
+- tapOn: "Estadísticas"
+- tapOn: "Ocultar"
+- takeScreenshot: 5-video
+- tapOn:
+    point: "50%,50%"
+- longPressOn:
+    point: "30%,60%"
+- swipe:
+    start: "40%,40%"
+    end: "60%,60%"
+- waitForAnimationToEnd:
+    timeout: 12000
+- takeScreenshot: 6-video-444
+- pressKey: Home
+- launchApp:
+    stopApp: false
+- waitForAnimationToEnd:
+    timeout: 12000
+- takeScreenshot: 7-al-volver

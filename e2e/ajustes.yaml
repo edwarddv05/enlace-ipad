@@ -1,0 +1,10 @@
+appId: com.edwarddv05.enlace
+---
+- launchApp:
+    stopApp: true
+- tapOn: "Ajustes"
+- takeScreenshot: 8-ajustes
+- tapOn: "Medir 4:4:4 ahora"
+- waitForAnimationToEnd:
+    timeout: 5000
+- takeScreenshot: 9-medida
