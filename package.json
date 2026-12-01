@@ -21,12 +21,15 @@
   },
   "devDependencies": {
     "@types/react": "~19.3.0",
+    "eslint": "^9.0.0",
+    "eslint-config-expo": "~58.0.4",
     "typescript": "~6.0.3"
   },
   "scripts": {
     "start": "expo start",
     "typecheck": "tsc --noEmit",
-    "prebuild": "expo prebuild -p ios --clean"
+    "prebuild": "expo prebuild -p ios --clean",
+    "lint": "expo lint"
   },
   "private": true
 }

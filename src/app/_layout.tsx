@@ -12,7 +12,7 @@ export default function Layout() {
   return (
     <ThemeProvider value={dark ? DarkTheme : DefaultTheme}>
       <Stack screenOptions={{ headerShadowVisible: false }}>
-        <Stack.Screen name="index" options={{ title: 'Enlace', headerLargeTitle: true, headerTransparent: true }} />
+        <Stack.Screen name="index" options={{ title: 'Enlace', headerLargeTitleEnabled: true, headerTransparent: true }} />
         <Stack.Screen name="pc" options={{ presentation: 'formSheet' }} />
         <Stack.Screen name="settings" options={{ presentation: 'formSheet', title: 'Ajustes' }} />
       </Stack>
