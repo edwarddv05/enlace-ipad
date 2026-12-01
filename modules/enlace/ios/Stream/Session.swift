@@ -452,7 +452,7 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
           out.append("camino \(l?.values["protocol"] as? String ?? "?") \(l?.values["candidateType"] as? String ?? "?")/\(m?.values["candidateType"] as? String ?? "?")")
         }
         if s.type == "inbound-rtp", s.values["kind"] as? String == "audio" {
-          out.append("audio \(s.values["bytesReceived"] ?? 0) bytes, perdidos \(s.values["packetsLost"] ?? 0)")
+          out.append("audio \((s.values["bytesReceived"] as? NSNumber)?.intValue ?? 0) bytes, perdidos \((s.values["packetsLost"] as? NSNumber)?.intValue ?? 0)")
         }
       }
       DispatchQueue.main.async { done(out.sorted().joined(separator: "; ")) }
