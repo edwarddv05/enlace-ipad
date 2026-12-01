@@ -1,3 +1,4 @@
+# La app completa, sin firmar.
 name: ipa
 on:
   workflow_dispatch:

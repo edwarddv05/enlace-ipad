@@ -1,3 +1,4 @@
+# Comprobacion rapida: tipos y pruebas, sin compilar la app.
 name: swift
 on:
   workflow_dispatch:
