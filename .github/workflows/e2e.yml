@@ -60,6 +60,7 @@ jobs:
           maestro --udid "$ID" test ../e2e/flow.yaml || echo FALLO flujo
           xcrun simctl io "$ID" screenshot fin.png
           maestro --udid "$ID" test ../e2e/ajustes.yaml || echo FALLO ajustes
+          maestro --udid "$ID" test ../e2e/salir.yaml || echo FALLO salir
           rm -rf v key.pem cert.pem
           cp -R ~/Library/Logs/DiagnosticReports/Enlace* . 2>/dev/null || true
           cp -R ~/.maestro/tests maestro 2>/dev/null || true

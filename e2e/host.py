@@ -18,6 +18,7 @@ F444, F420 = (base64.b64decode(re.search(n + r' = "([^"]+)"', fx).group(1)) for 
 
 KEY = ec.generate_private_key(ec.SECP256R1())
 SPKI = KEY.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+OTHER = ec.generate_private_key(ec.SECP256R1())  # tras QUIT, un impostor
 HOST, UUID, PIN = 'host-de-prueba', 'moonlightweb-native-host', '1234'
 COOKIE = secrets.token_hex(8)
 st = {'client': None, 'nonces': {}, 'counts': {}}
@@ -29,7 +30,7 @@ def framed(f): return b''.join(struct.pack('>I', len(x)) + x for x in (y.encode(
 
 
 def sign(m):
-    r, s = decode_dss_signature(KEY.sign(m, ec.ECDSA(hashes.SHA256())))
+    r, s = decode_dss_signature((OTHER if st.get('bad') else KEY).sign(m, ec.ECDSA(hashes.SHA256())))
     return b64(r.to_bytes(32, 'big') + s.to_bytes(32, 'big'))
 
 
@@ -97,6 +98,7 @@ async def start(r):
 
 async def quit_(r):
     proven(await r.json(), ['quit', UUID, '0'])
+    st['bad'] = True
     log('QUIT; mensajes recibidos', st['counts'])
     return web.json_response({})
 
@@ -162,6 +164,7 @@ async def ws(r):
             await w.send_json({'type': 'sdp', 'sdp': sdp, 'sig': sig, 'nonce': b64(nonce), 'host_id': HOST})
         elif o['type'] == 'sdp':
             theirs = re.search(r'a=fingerprint:sha-256 (\S+)', o['sdp']).group(1).upper()
+            if st.get('bad'): log('FALLO: la app respondio a un impostor')
             log('OK' if verify(o['sig'], framed(['MW-BIND-v1|browser', HOST, nonce, fp, theirs])) else 'FALLO', 'firma de la respuesta')
             log('OK' if 'stereo=1' in o['sdp'] else 'FALLO', 'opus estereo')
             await pc.setRemoteDescription(RTCSessionDescription(o['sdp'], 'answer'))
