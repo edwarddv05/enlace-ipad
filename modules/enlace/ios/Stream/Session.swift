@@ -286,8 +286,7 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   /// Con el audio ofrecido en los dos sentidos, la respuesta lleva el microfono
   /// (cerrado hasta que se abra desde el menu).
   private func attachMic(_ pc: RTCPeerConnection, offer sdp: String) {
-    let audioBoth = sdp.components(separatedBy: "
-m=").contains { $0.hasPrefix("audio") && $0.contains("a=sendrecv") }
+    let audioBoth = sdp.components(separatedBy: "\nm=").contains { $0.hasPrefix("audio") && $0.contains("a=sendrecv") }
     guard audioBoth, let f = factory,
       let t = pc.transceivers.first(where: { $0.mediaType == .audio })
     else { return }
