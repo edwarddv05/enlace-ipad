@@ -75,6 +75,7 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   private var bytes = 0
   private var lastFrameMs = 0.0
   private var dropsSeen = 0
+  private var pipKeyAskedMs = 0.0
 
   init(api: Api, config: StreamConfig, renderer: Renderer) {
     self.api = api
@@ -400,6 +401,33 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       }
     }
     askKeyIfNeeded()
+  }
+
+  /// La ventana flotante recibe cada cuadro comprimido.
+  func attach(_ pip: Pip) {
+    decoder.onSample = { [weak self, weak pip] s, key in
+      guard let self, let pip, !pip.enqueue(s, key: key) else { return }
+      let now = Self.nowMs()
+      guard now - self.pipKeyAskedMs > 500 else { return }
+      self.pipKeyAskedMs = now
+      DispatchQueue.main.async { self.send(["type": "requestidr"]) }
+    }
+  }
+
+  func requestKey() { send(["type": "requestidr"]) }
+
+  /// En segundo plano solo dibuja la ventana flotante; al volver, el
+  /// decodificador propio empieza de nuevo desde un cuadro completo.
+  func background(_ on: Bool) {
+    renderer.paused = on
+    video.async {
+      self.decoder.local = !on
+      if !on {
+        self.decoder.reset()
+        self.gate.broken()
+      }
+    }
+    if !on { requestKey() }
   }
 
   private func askKeyIfNeeded() {

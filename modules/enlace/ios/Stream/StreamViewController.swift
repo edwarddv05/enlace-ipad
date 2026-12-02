@@ -20,6 +20,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private let stage = KeyStage()
   private let soft = SoftKeyboard()
   private let hud = Hud()
+  private let pip = Pip()
   private let status = StatusView()
   private let statsLabel = PaddedLabel()
   private let note = PaddedLabel()
@@ -72,7 +73,12 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     stage.isMultipleTouchEnabled = true
     stage.owner = self
     view.addSubview(stage)
+    stage.layer.addSublayer(pip.layer)
     stage.layer.addSublayer(renderer.layer)
+    session.attach(pip)
+    pip.onNeedKey = { [weak self] in self?.session.requestKey() }
+    pip.onActive = { [weak self] on in if on { self?.releaseInput() } }
+    pip.onClosed = { [weak self] in self?.session.finish("background") }
     stage.addInteraction(UIPointerInteraction(delegate: self))
     soft.input = input
     soft.onHide = { [weak self] in self?.stage.becomeFirstResponder() }
@@ -133,6 +139,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     renderer.layer.frame = r
+    pip.layer.frame = r
     renderer.layer.contentsScale = scale
     renderer.layer.drawableSize = CGSize(width: (r.width * scale).rounded(), height: (r.height * scale).rounded())
     CATransaction.commit()
@@ -192,6 +199,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private func close(_ reason: String, _ message: String) {
     guard !closed else { return }
     closed = true
+    pip.stop()
     input.end()
     link?.invalidate()
     link = nil
@@ -238,9 +246,20 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
       view.setNeedsLayout()
     case .secure: input.secureAttention()
     case .mic: toggleMic()
+    case .pip: floatAway()
     case .key(let u): input.tap(u)
     }
   }
+
+  // MARK: - Ventana flotante
+
+  private func floatAway() {
+    guard pip.supported else { return say("Este iPad no permite la ventana flotante.") }
+    if !hud.isHidden { toggleHud() }
+    pip.startAndLeave()
+  }
+
+  @objc private func swipedUp() { floatAway() }
 
   // MARK: - Microfono
 
@@ -424,12 +443,22 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
       self?.releaseButtons()
     }
     on(UIApplication.willResignActiveNotification) { [weak self] _ in self?.releaseInput() }
+    on(UIApplication.willEnterForegroundNotification) { [weak self] _ in self?.session.background(false) }
     on(UIApplication.didBecomeActiveNotification) { [weak self] _ in
       guard let self, !self.closed else { return }
+      if self.pip.active { self.pip.stop() }
       self.refreshChrome()
       if !self.soft.isFirstResponder { self.stage.becomeFirstResponder() }
     }
-    on(UIApplication.didEnterBackgroundNotification) { [weak self] _ in self?.session.finish("background") }
+    on(UIApplication.didEnterBackgroundNotification) { [weak self] _ in
+      guard let self else { return }
+      self.session.background(true)
+      // Sin ventana flotante (no empezo o se cerro) la transmision termina.
+      DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+        guard let self, !self.closed, UIApplication.shared.applicationState == .background, !self.pip.active else { return }
+        self.session.finish("background")
+      }
+    }
   }
 
   private func releaseDevices() {
@@ -481,6 +510,9 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
 
     let menu = add(UITapGestureRecognizer(target: self, action: #selector(menuTap)), direct)
     menu.numberOfTouchesRequired = 3
+    let up = add(UISwipeGestureRecognizer(target: self, action: #selector(swipedUp)), direct)
+    up.direction = .up
+    up.numberOfTouchesRequired = 3
     let tap = add(UITapGestureRecognizer(target: self, action: #selector(tapped(_:))), direct)
     let tap2 = add(UITapGestureRecognizer(target: self, action: #selector(tapped2(_:))), direct)
     tap2.numberOfTouchesRequired = 2
@@ -694,7 +726,7 @@ final class StatusView: UIView {
 
 /// El menu flotante: tres dedos o ⌃⌥M.
 final class Hud: UIView {
-  enum Action { case close, quit, smaller, bigger, keyboard, capture, mic, stats, secure, key(Int) }
+  enum Action { case close, quit, smaller, bigger, keyboard, capture, mic, pip, stats, secure, key(Int) }
   var onAction: ((Action) -> Void)?
   var capture = true { didSet { captureButton.isSelected = capture } }
   var mic = false {
@@ -718,7 +750,7 @@ final class Hud: UIView {
 
     let main = row([
       make("chevron.up", "Ocultar", .close), make("minus.magnifyingglass", "Reducir escala", .smaller),
-      make("plus.magnifyingglass", "Aumentar escala", .bigger), make("keyboard", "Teclado", .keyboard), captureButton, micButton,
+      make("plus.magnifyingglass", "Aumentar escala", .bigger), make("keyboard", "Teclado", .keyboard), captureButton, micButton, make("pip.enter", "Flotante", .pip),
       make("chart.bar", "Estadísticas", .stats), make("rectangle.portrait.and.arrow.right", "Salir", .quit),
     ])
     main.spacing = 8
@@ -728,7 +760,7 @@ final class Hud: UIView {
       ("Av Pág", .key(0x4e)), ("Impr", .key(0x46)), ("Ctrl+Alt+Supr", .secure),
     ]
     let hint = UILabel()
-    hint.text = "Abre este menú con tres dedos o con ⌃⌥M  ·  Escala: ⌃⌥↑ y ⌃⌥↓  ·  Esc: ⌘."
+    hint.text = "Menú: toca con tres dedos o ⌃⌥M  ·  Ventana flotante: desliza tres dedos hacia arriba  ·  Escala: ⌃⌥↑ y ⌃⌥↓  ·  Esc: ⌘."
     hint.font = .preferredFont(forTextStyle: .footnote)
     hint.textColor = .secondaryLabel
     hint.textAlignment = .center

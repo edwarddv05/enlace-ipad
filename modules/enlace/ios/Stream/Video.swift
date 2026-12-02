@@ -13,6 +13,10 @@ final class Decoder {
 
   var onFrame: ((CVPixelBuffer) -> Void)?
   var onError: ((OSStatus) -> Void)?
+  /// Cada cuadro comprimido, para la ventana flotante (PiP).
+  var onSample: ((CMSampleBuffer, Bool) -> Void)?
+  /// false en segundo plano: solo la ventana flotante decodifica.
+  var local = true
   private(set) var chroma = 1
   private(set) var size = CGSize.zero
   private(set) var hardware = false
@@ -53,6 +57,8 @@ final class Decoder {
       allocator: nil, dataBuffer: block, formatDescription: format, sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
       sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample)
     guard st == noErr, let sample else { throw Failure.format(st) }
+    onSample?(sample, key)
+    guard local else { return }
     st = VTDecompressionSessionDecodeFrame(
       session, sampleBuffer: sample, flags: [._EnableAsynchronousDecompression, ._1xRealTimePlayback], infoFlagsOut: nil
     ) { [weak self] status, _, image, _, _ in
@@ -175,8 +181,19 @@ final class Renderer {
     }
     """
 
+  /// En segundo plano no se puede usar la GPU: no se dibuja nada.
+  var paused: Bool {
+    get { lock.lock(); defer { lock.unlock() }; return halted }
+    set { lock.lock(); halted = newValue; if newValue { pending = nil }; lock.unlock() }
+  }
+  private var halted = false
+
   func submit(_ b: CVPixelBuffer) {
     lock.lock()
+    if halted {
+      lock.unlock()
+      return
+    }
     if pending != nil { skipped += 1 }
     pending = b
     let go = !scheduled && !stopped
@@ -213,7 +230,7 @@ final class Renderer {
     let b = pending ?? first
     if pending != nil { skipped += 1 }
     pending = nil
-    let halted = stopped
+    let halted = stopped || self.halted
     lock.unlock()
     guard !halted else { return }
 

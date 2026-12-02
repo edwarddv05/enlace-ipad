@@ -38,6 +38,9 @@ appId: com.edwarddv05.enlace
     timeout: 10000
 - takeScreenshot: 6-video-444
 - pressKey: Home
+- waitForAnimationToEnd:
+    timeout: 4000
+- takeScreenshot: 6b-pip
 - launchApp:
     stopApp: false
 - waitForAnimationToEnd:
