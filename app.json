@@ -13,7 +13,8 @@
       "infoPlist": {
         "NSLocalNetworkUsageDescription": "Para conectarse directamente con tu PC cuando está en la misma red.",
         "UIApplicationSupportsIndirectInputEvents": true,
-        "ITSAppUsesNonExemptEncryption": false
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSMicrophoneUsageDescription": "Para que el PC oiga tu voz cuando abres el micrófono desde el menú de la transmisión."
       }
     },
     "plugins": [

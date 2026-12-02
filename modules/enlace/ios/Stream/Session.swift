@@ -39,6 +39,10 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   var onEnd: ((String, String) -> Void)?
   private(set) var stats = StreamStats()
   private(set) var open = false
+  /// El PC acepta el microfono; si no, por que (mic_why).
+  private(set) var micAllowed = false
+  private(set) var micWhy = ""
+  private var micTrack: RTCAudioTrack?
 
   private static let sslReady: Bool = RTCInitializeSSL()
   private var audio: AudioOut?
@@ -99,7 +103,9 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       "video_codec": "hevc", "codec_auto": false, "hdr_enabled": false, "chroma_444_enabled": config.chroma444, "stream_fps": config.fps,
       "stream_bitrate": config.kbps, "stream_bitrate_auto": false, "stream_height": config.height,
       "stream_aspect": "\(config.width):\(config.height)", "follow_display_shape": true, "stream_fit_box": true, "stream_allow_upscale": true,
-      "stream_match_display": true, "stream_fallback_width": 0, "stream_fallback_height": 0, "mic_enabled": false,
+      "stream_match_display": true, "stream_fallback_width": 0, "stream_fallback_height": 0, "mic_enabled": true,
+      // Solo la pantalla del iPad: las del PC se apagan mientras dura.
+      "others_off": true,
       "transport_mode": modes[attempt],
     ]
     Task { @MainActor in
@@ -107,6 +113,8 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
         let r = try await api.start(host: config.host, appId: config.appId, body: body)
         started = true
         slot = r["slot"] as? Int ?? -1
+        micAllowed = r["mic"] as? Bool == true
+        micWhy = r["mic_why"] as? String ?? ""
         if ended {
           // Se cerro mientras el PC abria el escritorio: hay que soltarlo.
           try? await api.quit(host: config.host, slot: slot)
@@ -250,6 +258,7 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
         self.remoteSet = true
         self.heldCandidates.forEach { self.addCandidate($0.0, $0.1) }
         self.heldCandidates = []
+        self.attachMic(pc, offer: sdp)
         pc.answer(for: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)) { a, e in
           if let e { return fail(e) }
           guard let a else { return }
@@ -272,6 +281,31 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
         }
       }
     }
+  }
+
+  /// Con el audio ofrecido en los dos sentidos, la respuesta lleva el microfono
+  /// (cerrado hasta que se abra desde el menu).
+  private func attachMic(_ pc: RTCPeerConnection, offer sdp: String) {
+    let audioBoth = sdp.components(separatedBy: "
+m=").contains { $0.hasPrefix("audio") && $0.contains("a=sendrecv") }
+    guard audioBoth, let f = factory,
+      let t = pc.transceivers.first(where: { $0.mediaType == .audio })
+    else { return }
+    micAllowed = true
+    let track = f.audioTrack(with: f.audioSource(with: nil), trackId: "mic")
+    track.isEnabled = audio?.micOpen ?? false
+    t.sender.track = track
+    var e: NSError?
+    t.setDirection(.sendRecv, error: &e)
+    if let e { NSLog("[Enlace] microfono: \(e)") }
+    micTrack = track
+  }
+
+  var micOpen: Bool { audio?.micOpen ?? false }
+
+  func setMic(_ on: Bool) {
+    audio?.micOpen = on
+    micTrack?.isEnabled = on
   }
 
   private func remoteCandidate(_ c: String, _ mid: String) {
@@ -307,6 +341,7 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     pc?.delegate = nil
     pc?.close()
     pc = nil
+    micTrack = nil
     factory = nil
     audio = nil
     remoteSet = false

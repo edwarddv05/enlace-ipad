@@ -1,3 +1,4 @@
+import AVFoundation
 import GameController
 import UIKit
 
@@ -21,6 +22,8 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private let hud = Hud()
   private let status = StatusView()
   private let statsLabel = PaddedLabel()
+  private let note = PaddedLabel()
+  private var noteHide: DispatchWorkItem?
   private var videoSize = CGSize.zero
   private var videoRect = CGRect.zero
   private var capture: Bool
@@ -75,6 +78,9 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     soft.onHide = { [weak self] in self?.stage.becomeFirstResponder() }
     view.addSubview(soft)
     view.addSubview(statsLabel)
+    note.numberOfLines = 0
+    note.isHidden = true
+    view.addSubview(note)
     view.addSubview(status)
     view.addSubview(hud)
     statsLabel.isHidden = !options.stats
@@ -135,6 +141,8 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     hud.frame = CGRect(x: ((b.width - s.width) / 2).rounded(), y: max(view.safeAreaInsets.top, 16), width: s.width, height: s.height)
     statsLabel.sizeToFit()
     statsLabel.frame.origin = CGPoint(x: 12, y: b.height - statsLabel.bounds.height - 12)
+    let n = note.sizeThatFits(CGSize(width: min(b.width - 64, 560), height: b.height))
+    note.frame = CGRect(x: ((b.width - n.width) / 2).rounded(), y: hud.isHidden ? 24 : hud.frame.maxY + 12, width: n.width, height: n.height)
     soft.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
   }
 
@@ -229,8 +237,42 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
       updateStats()
       view.setNeedsLayout()
     case .secure: input.secureAttention()
+    case .mic: toggleMic()
     case .key(let u): input.tap(u)
     }
+  }
+
+  // MARK: - Microfono
+
+  private func toggleMic() {
+    if session.micOpen {
+      session.setMic(false)
+      hud.mic = false
+      return say("Micrófono cerrado.")
+    }
+    guard session.micAllowed else {
+      return say(session.micWhy.isEmpty ? "El PC no acepta el micrófono." : "El PC no acepta el micrófono: \(session.micWhy)")
+    }
+    AVAudioApplication.requestRecordPermission { ok in
+      DispatchQueue.main.async { [weak self] in
+        guard let self, !self.closed else { return }
+        guard ok else { return self.say("Enlace no tiene permiso para el micrófono: actívalo en Ajustes › Enlace.") }
+        self.session.setMic(true)
+        self.hud.mic = true
+        self.say("Micrófono abierto: en el PC es «CABLE Output».")
+      }
+    }
+  }
+
+  /// Un aviso breve sobre el video.
+  private func say(_ t: String) {
+    note.text = t
+    note.isHidden = false
+    view.setNeedsLayout()
+    noteHide?.cancel()
+    let w = DispatchWorkItem { [weak self] in self?.note.isHidden = true }
+    noteHide = w
+    DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: w)
   }
 
   // MARK: - Teclado
@@ -652,9 +694,16 @@ final class StatusView: UIView {
 
 /// El menu flotante: tres dedos o ⌃⌥M.
 final class Hud: UIView {
-  enum Action { case close, quit, smaller, bigger, keyboard, capture, stats, secure, key(Int) }
+  enum Action { case close, quit, smaller, bigger, keyboard, capture, mic, stats, secure, key(Int) }
   var onAction: ((Action) -> Void)?
   var capture = true { didSet { captureButton.isSelected = capture } }
+  var mic = false {
+    didSet {
+      micButton.isSelected = mic
+      micButton.configuration?.image = UIImage(systemName: mic ? "mic.fill" : "mic.slash")
+    }
+  }
+  private lazy var micButton = make("mic.slash", "Micrófono", .mic, toggle: true)
   private let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterialDark))
   private let stack = UIStackView()
   private lazy var captureButton = make("cursorarrow.rays", "Capturar mouse", .capture, toggle: true)
@@ -669,7 +718,7 @@ final class Hud: UIView {
 
     let main = row([
       make("chevron.up", "Ocultar", .close), make("minus.magnifyingglass", "Reducir escala", .smaller),
-      make("plus.magnifyingglass", "Aumentar escala", .bigger), make("keyboard", "Teclado", .keyboard), captureButton,
+      make("plus.magnifyingglass", "Aumentar escala", .bigger), make("keyboard", "Teclado", .keyboard), captureButton, micButton,
       make("chart.bar", "Estadísticas", .stats), make("rectangle.portrait.and.arrow.right", "Salir", .quit),
     ])
     main.spacing = 8
