@@ -249,6 +249,22 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   }
 
   private var shortcutsDown = Set<Int>()
+  private var capsNotes: [String] = []
+  private var capsNoted = 0
+
+  /// Diagnostico en el registro del PC: de donde sale cada Bloq Mayus.
+  private func noteCaps(_ s: String) {
+    guard capsNoted < 12 else { return }
+    capsNoted += 1
+    capsNotes.append("[Enlace] bloq mayus: " + s)
+    guard capsNotes.count == 1 else { return }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+      guard let self else { return }
+      let lines = self.capsNotes
+      self.capsNotes = []
+      Task { await self.session.api.log(lines) }
+    }
+  }
 
   private func keyDown(_ u: Int, _ text: String) {
     pendingDown.removeValue(forKey: u)?.cancel()
@@ -279,6 +295,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
       let u = k.keyCode.rawValue
       guard Keys.table[u] != nil else { continue }
       rest.remove(p)
+      if u == 0x39 && down { noteCaps("de iPadOS, ignorado (alphaShift=\(k.modifierFlags.contains(.alphaShift)))") }
       if down {
         uikitDown.insert(u)
         keyDown(u, k.characters)
@@ -293,7 +310,12 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     k.keyboardInput?.keyChangedHandler = { [weak self] _, _, code, down in
       guard let self, self.session.open, UIApplication.shared.applicationState == .active else { return }
       let u = code.rawValue
-      guard u != 0x39, Keys.table[u] != nil else { return }
+      if u == 0x39 {
+        guard down else { return }
+        self.input.toggleCaps()
+        return self.noteCaps("tecla fisica, \(self.input.caps ? "activado" : "desactivado")")
+      }
+      guard Keys.table[u] != nil else { return }
       if !down { return self.keyUp(u) }
       // UIKit trae el caracter y va primero; si no llega, esta es la red.
       guard !self.uikitDown.contains(u), self.pendingDown[u] == nil, !self.soft.isFirstResponder else { return }

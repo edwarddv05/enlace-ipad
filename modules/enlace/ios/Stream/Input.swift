@@ -16,10 +16,13 @@ final class Input {
   /// Teclas cuyo soltado ya se envio o no debe enviarse.
   private var swallow = Set<Int>()
   private var pasteSeen: Int?
+  /// Bloq Mayus segun la tecla fisica (GameController), no segun iPadOS.
+  private(set) var caps = false
   private var dx = 0.0, dy = 0.0, wx = 0.0, wy = 0.0
 
   func begin() {
-    emit(["type": "locksync", "numLock": true, "capsLock": false, "scrollLock": false])
+    caps = false
+    lockSync()
     state(force: true)
     let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.state() }
     RunLoop.main.add(t, forMode: .common)
@@ -34,6 +37,16 @@ final class Input {
 
   private func emit(_ o: [String: Any]) { send?(o) }
 
+  /// El host lee su estado real y pulsa solo los bloqueos que difieren: un
+  /// estado fijo no se desincroniza como un pulso de Bloq Mayus.
+  private func lockSync() { emit(["type": "locksync", "numLock": true, "capsLock": caps, "scrollLock": false]) }
+
+  /// La tecla fisica Bloq Mayus.
+  func toggleCaps() {
+    caps.toggle()
+    lockSync()
+  }
+
   private func has(_ u: [Int]) -> Bool { held.contains { u.contains($0.usage) } }
   func isHeld(_ u: Int) -> Bool { has([u]) }
   var mods: Mods { Mods(ctrl: has(Keys.ctrl), shift: has(Keys.shift), alt: has(Keys.alt), meta: has(Keys.meta)) }
@@ -46,7 +59,9 @@ final class Input {
   func down(_ usage: Int, text: String) {
     guard let k = Keys.table[usage], !isHeld(usage), !swallow.contains(usage) else { return }
     let m = mods
-    if usage == 0x39 { return tap(usage) }  // Bloq Mayus no tiene soltado fiable en iPadOS.
+    // iPadOS entrega pulsaciones de Bloq Mayus que nadie hizo: solo cuenta
+    // la tecla fisica, por toggleCaps.
+    if usage == 0x39 { return }
     if m.meta && !m.ctrl && !m.alt && !m.shift {
       if usage == 0x37 {  // ⌘. = Esc, como en todo iPadOS.
         swallow.insert(usage)
@@ -66,7 +81,7 @@ final class Input {
       swallow.insert(usage)
       return paste(injectCtrl: false)
     }
-    let t = Keys.typed(k, text: text, mods: m, leftAlt: isHeld(0xe2) && !isHeld(0xe6))
+    let t = Keys.typed(k, text: text, mods: m, leftAlt: isHeld(0xe2) && !isHeld(0xe6), caps: caps)
     var next = m
     if Keys.ctrl.contains(usage) { next.ctrl = true }
     if Keys.shift.contains(usage) { next.shift = true }

@@ -84,7 +84,7 @@ export default function Home() {
                 <Row
                   key={key}
                   icon={/steam|game|juego/i.test(a.name) ? 'gamecontroller' : 'display'}
-                  title={/virtual display/i.test(a.name) ? 'Escritorio' : a.name}
+                  {...label(a.name)}
                   disabled={busy !== null}
                   onPress={() => open(pc, a)}
                   right={busy === key ? <ActivityIndicator /> : <SymbolView name="chevron.right" size={14} tintColor={color.third} />}
@@ -97,6 +97,14 @@ export default function Home() {
       </ScrollView>
     </>
   );
+}
+
+/** La pantalla virtual se ajusta al iPad; un monitor real conserva su resolución. */
+function label(name: string): { title: string; detail?: string } {
+  if (/virtual display/i.test(name)) return { title: 'Escritorio', detail: 'A la resolución del iPad' };
+  const n = /^display (\d+)$/i.exec(name);
+  if (n) return { title: `Monitor ${n[1]}`, detail: 'Pantalla física del PC, con su propia resolución' };
+  return { title: name };
 }
 
 const s = StyleSheet.create({

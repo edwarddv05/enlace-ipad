@@ -10,10 +10,10 @@ appId: com.edwarddv05.enlace
 - takeScreenshot: 2-formulario
 - tapOn: "Emparejar"
 - extendedWaitUntil:
-    visible: "Escritorio"
+    visible: "Escritorio.*"
     timeout: 20000
 - takeScreenshot: 3-lista
-- tapOn: "Escritorio"
+- tapOn: "Escritorio.*"
 - extendedWaitUntil:
     visible: "Ocultar"
     timeout: 40000

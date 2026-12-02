@@ -98,19 +98,24 @@ enum Keys {
 
   /// Que caracter acompana a una tecla, o ninguno si cuenta su posicion.
   /// leftAlt: solo esta pulsada la Option izquierda.
-  static func typed(_ k: KeyInfo, text: String, mods m: Mods, leftAlt: Bool) -> Typed {
+  /// caps: Bloq Mayus segun la tecla fisica, no segun iPadOS.
+  static func typed(_ k: KeyInfo, text raw: String, mods m: Mods, leftAlt: Bool, caps: Bool = false) -> Typed {
     let letter = k.code.hasPrefix("Key")
     let typingAlt = m.alt && !m.ctrl && !m.meta
     // Option izquierda + letra es Alt; con signos, o la derecha, escribe (@, #).
     if typingAlt && leftAlt && letter { return Typed() }
-    guard text.count == 1, let c = text.unicodeScalars.first, c.value >= 0x20, c.value != 0x7f,
+    guard raw.count == 1, let c = raw.unicodeScalars.first, c.value >= 0x20, c.value != 0x7f,
       !(0xf700...0xf8ff).contains(c.value)
     else { return Typed() }
     if typingAlt {
       // Espacio, Enter y las teclas sin signo propio conservan el Alt (Alt+Espacio).
-      guard k.us != nil, text != " ", text != "\u{a0}" else { return Typed() }
-      return accents.contains(text) ? Typed() : Typed(char: text, nonUs: true, altGraph: true)
+      guard k.us != nil, raw != " ", raw != "\u{a0}" else { return Typed() }
+      return accents.contains(raw) ? Typed() : Typed(char: raw, nonUs: true, altGraph: true)
     }
+    // La mayuscula la deciden Mayus y la tecla fisica Bloq Mayus, no el
+    // estado de iPadOS, que cambia sin que nadie pulse nada. En un atajo
+    // (Ctrl, Cmd) Bloq Mayus no cuenta: Ctrl+A no es Ctrl+Mayus+A.
+    let text = cased(raw, upper: m.shift != (caps && !m.ctrl && !m.meta))
     let us = k.us?[m.shift ? 1 : 0]
     if accents.contains(text) && us != text { return Typed() }
     if m.ctrl || m.meta || m.alt {
@@ -119,5 +124,12 @@ enum Keys {
     // Bloq Mayus no es otra distribucion: las letras se comparan sin mayusculas.
     let same = letter ? text.lowercased() == k.us?[0] : text == us
     return Typed(char: text, nonUs: !same, altGraph: false)
+  }
+
+  /// Una letra con mayuscula y minuscula de un solo caracter; lo demas, igual.
+  static func cased(_ s: String, upper: Bool) -> String {
+    let u = s.uppercased(), l = s.lowercased()
+    guard u != l, u.count == 1, l.count == 1 else { return s }
+    return upper ? u : l
   }
 }

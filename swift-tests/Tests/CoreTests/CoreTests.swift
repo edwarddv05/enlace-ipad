@@ -119,7 +119,15 @@ final class CoreTests: XCTestCase {
     let none = Mods()
     typealias T = Keys.Typed
     XCTAssertEqual(Keys.typed(a, text: "a", mods: none, leftAlt: false), T(char: "a"))
-    XCTAssertEqual(Keys.typed(a, text: "A", mods: none, leftAlt: false), T(char: "A"))  // Bloq Mayus
+    // La mayuscula sale de Mayus y de la tecla fisica Bloq Mayus, no de iPadOS.
+    XCTAssertEqual(Keys.typed(a, text: "A", mods: none, leftAlt: false), T(char: "a"))
+    XCTAssertEqual(Keys.typed(a, text: "a", mods: none, leftAlt: false, caps: true), T(char: "A"))
+    XCTAssertEqual(Keys.typed(a, text: "A", mods: Mods(shift: true), leftAlt: false, caps: true), T(char: "a"))
+    XCTAssertEqual(Keys.typed(a, text: "a", mods: Mods(shift: true), leftAlt: false), T(char: "A"))
+    XCTAssertEqual(Keys.typed(semi, text: "ñ", mods: none, leftAlt: false, caps: true), T(char: "Ñ", nonUs: true))
+    XCTAssertEqual(Keys.typed(a, text: "A", mods: Mods(ctrl: true), leftAlt: false, caps: true), T(char: "a"))  // Ctrl+A, no Ctrl+Mayus+A
+    XCTAssertEqual(Keys.typed(two, text: "2", mods: none, leftAlt: false, caps: true), T(char: "2"))
+    XCTAssertEqual(Keys.cased("ß", upper: true), "ß")
     XCTAssertEqual(Keys.typed(semi, text: "ñ", mods: none, leftAlt: false), T(char: "ñ", nonUs: true))
     XCTAssertEqual(Keys.typed(two, text: "\"", mods: Mods(shift: true), leftAlt: false), T(char: "\"", nonUs: true))
     XCTAssertEqual(Keys.typed(a, text: "å", mods: Mods(alt: true), leftAlt: true), T())  // Alt+A
