@@ -11,6 +11,9 @@
       "supportsTablet": true,
       "bundleIdentifier": "com.edwarddv05.enlace",
       "infoPlist": {
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true
+        },
         "NSLocalNetworkUsageDescription": "Para conectarse directamente con tu PC cuando está en la misma red.",
         "UIApplicationSupportsIndirectInputEvents": true,
         "ITSAppUsesNonExemptEncryption": false,
