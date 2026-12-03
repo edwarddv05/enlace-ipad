@@ -53,6 +53,27 @@ final class CoreTests: XCTestCase {
     XCTAssertTrue(Wire.opusStereo("a=rtpmap:96 opus/48000/2\r\n").contains("a=fmtp:96 stereo=1"))
   }
 
+  func testPinchZoomAccumulatesSmallMovements() {
+    var zoom = PinchZoom()
+    XCTAssertEqual(zoom.update(scale: 1.1), 0)
+    XCTAssertEqual(zoom.update(scale: 1.1), 0)
+    XCTAssertEqual(zoom.update(scale: 1.1), 1)
+    XCTAssertEqual(zoom.update(scale: 1), 0)
+    zoom = PinchZoom()
+    XCTAssertEqual(zoom.update(scale: 1 / 1.1), 0)
+    XCTAssertEqual(zoom.update(scale: 1 / 1.2), -1)
+  }
+
+  func testPinchZoomDoesNotQueueLargeJumps() {
+    var zoom = PinchZoom()
+    XCTAssertEqual(zoom.update(scale: 8), 1)
+    XCTAssertEqual(zoom.update(scale: 1), 0)
+    XCTAssertEqual(zoom.update(scale: .nan), 0)
+    XCTAssertEqual(zoom.update(scale: 0), 0)
+    XCTAssertEqual(zoom.update(scale: 0.06), -1)
+    XCTAssertEqual(zoom.update(scale: 1), 0)
+  }
+
   private func chunk(_ id: UInt32, _ i: UInt16, _ n: UInt16, _ body: [UInt8], flags: UInt8 = 0) -> Data {
     var d = Data()
     func be<T: FixedWidthInteger>(_ v: T) { withUnsafeBytes(of: v.bigEndian) { d.append(contentsOf: $0) } }

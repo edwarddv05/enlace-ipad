@@ -40,7 +40,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private var glideTime: CFTimeInterval = 0
   private var panWorks = false
   private var pendingUp = Set<Int>()
-  private var pinchSteps = 0.0
+  private var pinchZoom = PinchZoom()
   private var pendingDown: [Int: DispatchWorkItem] = [:]
   private var uikitDown = Set<Int>()
   private var indirectButtons = 0
@@ -669,17 +669,13 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     guard session.open else { return }
     switch g.state {
     case .began, .changed:
-      if g.state == .began { pinchSteps = 0 }
+      if g.state == .began { pinchZoom = PinchZoom() }
       glide = .zero
-      guard g.scale.isFinite, g.scale > 0 else { return }
-      pinchSteps += log(Double(g.scale)) / log(1.1)
+      let steps = pinchZoom.update(scale: Double(g.scale))
       g.scale = 1
-      let steps = Int(min(max(pinchSteps.rounded(.towardZero), -8), 8))
-      guard steps != 0 else { return }
-      pinchSteps -= Double(steps)
-      input.zoom(steps)
+      if steps != 0 { input.zoom(steps) }
     default:
-      pinchSteps = 0
+      pinchZoom = PinchZoom()
     }
   }
 
