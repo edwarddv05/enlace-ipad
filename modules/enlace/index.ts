@@ -7,6 +7,7 @@ export type End = {
 };
 export type Probe = { ok: boolean; contrast: number; format: string; hardware: boolean; error: string };
 export type StartOptions = {
+  pcId: string;
   url: string;
   hostId: string;
   host: string;
@@ -26,6 +27,8 @@ type Native = {
   apps(url: string): Promise<App[]>;
   trust(url: string, fingerprint: string): Promise<void>;
   forget(url: string, hostId: string): Promise<void>;
+  configureFileClipboard(pcId: string, invitation: string): Promise<void>;
+  forgetFileClipboard(pcId: string): Promise<void>;
   probe444(): Promise<Probe>;
   start(options: StartOptions): Promise<End>;
 };

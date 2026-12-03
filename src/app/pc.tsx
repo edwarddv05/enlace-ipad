@@ -38,6 +38,7 @@ export default function PcForm() {
   const [name, setName] = useState(pc?.name ?? '');
   const [url, setUrl] = useState(pc?.url ?? '');
   const [pin, setPin] = useState('');
+  const [fileInvite, setFileInvite] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -84,6 +85,21 @@ export default function PcForm() {
     }
   };
 
+  const pairFiles = async () => {
+    if (!pc || busy || moved || !fileInvite.trim()) return;
+    setBusy(true);
+    setError('');
+    try {
+      await Enlace.configureFileClipboard(pc.id, fileInvite.trim());
+      setFileInvite('');
+      Alert.alert('Portapapeles de archivos vinculado');
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const forget = () =>
     Alert.alert('¿Olvidar este PC?', 'Para volver a usarlo necesitarás el PIN.', [
       { text: 'Cancelar', style: 'cancel' },
@@ -94,6 +110,7 @@ export default function PcForm() {
           if (!pc) return;
           const shared = get().pcs.some((p) => p.id !== pc.id && p.hostId === pc.hostId);
           await Enlace.forget(pc.url, shared ? '' : pc.hostId);
+          await Enlace.forgetFileClipboard(pc.id);
           removePc(pc.id);
           router.back();
         },
@@ -142,10 +159,25 @@ export default function PcForm() {
           />
         </Section>
         {pc ? (
-          <Section>
-            <Row title="Actualizar lista de aplicaciones" accent disabled={busy || moved} onPress={refresh} />
-            <Row title="Olvidar este PC" destructive disabled={busy} onPress={forget} />
-          </Section>
+          <>
+            <Section footer="Pega la invitación que genera el receptor de archivos en Windows.">
+              <Field
+                label="Invitación"
+                accessibilityLabel="Invitación del receptor de archivos"
+                value={fileInvite}
+                onChangeText={setFileInvite}
+                autoComplete="off"
+                textContentType="none"
+                secureTextEntry
+                editable={!busy && !moved}
+              />
+              <Row title="Vincular portapapeles de archivos" accent disabled={busy || moved || !fileInvite.trim()} onPress={pairFiles} />
+            </Section>
+            <Section>
+              <Row title="Actualizar lista de aplicaciones" accent disabled={busy || moved} onPress={refresh} />
+              <Row title="Olvidar este PC" destructive disabled={busy} onPress={forget} />
+            </Section>
+          </>
         ) : null}
       </ScrollView>
     </>

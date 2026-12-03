@@ -16,6 +16,8 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private let session: StreamSession
   private let renderer: Renderer
   private let input = Input()
+  private let fileClipboard: FileClipboard?
+  private var fileTransfer: Task<Void, Never>?
   private var options: StreamOptions
   private let stage = KeyStage()
   private let soft = SoftKeyboard()
@@ -25,6 +27,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private let statsLabel = PaddedLabel()
   private let note = PaddedLabel()
   private var noteHide: DispatchWorkItem?
+  private var backgroundExit: DispatchWorkItem?
   private var videoSize = CGSize.zero
   private var videoRect = CGRect.zero
   private var capture: Bool
@@ -35,14 +38,17 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private var glide = CGPoint.zero
   private var glideTime: CFTimeInterval = 0
   private var panWorks = false
+  private var pendingUp = Set<Int>()
+  private var pinchSteps = 0.0
   private var pendingDown: [Int: DispatchWorkItem] = [:]
   private var uikitDown = Set<Int>()
   private var indirectButtons = 0
 
-  init(session: StreamSession, renderer: Renderer, options: StreamOptions) {
+  init(session: StreamSession, renderer: Renderer, options: StreamOptions, fileClipboard: FileClipboard? = nil) {
     self.session = session
     self.renderer = renderer
     self.options = options
+    self.fileClipboard = fileClipboard
     capture = options.capture
     super.init(nibName: nil, bundle: nil)
     modalPresentationStyle = .fullScreen
@@ -57,8 +63,8 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   override var prefersStatusBarHidden: Bool { true }
   override var prefersHomeIndicatorAutoHidden: Bool { true }
   override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .all }
-  override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
-  override var prefersPointerLocked: Bool { capture && hud.isHidden && !closed }
+  override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .all }
+  override var prefersPointerLocked: Bool { capture && hud.isHidden && !pip.active && !closed }
 
   private var locked: Bool { view.window?.windowScene?.pointerLockState?.isLocked ?? false }
 
@@ -77,11 +83,23 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     stage.layer.addSublayer(renderer.layer)
     session.attach(pip)
     pip.onNeedKey = { [weak self] in self?.session.requestKey() }
-    pip.onActive = { [weak self] on in if on { self?.releaseInput() } }
+    pip.onActive = { [weak self] on in
+      self?.hud.floating = on
+      if on { self?.releaseInput() }
+      self?.refreshChrome()
+    }
+    pip.onUnavailable = { [weak self] in self?.say("La ventana flotante no está disponible en este momento.") }
+    input.onPasteUnavailable = { [weak self] in self?.say("No hay texto disponible para pegar en este PC.") }
+    input.onPasteFiles = { [weak self] in self?.pasteFiles() ?? false }
     pip.onClosed = { [weak self] in self?.session.finish("background") }
     stage.addInteraction(UIPointerInteraction(delegate: self))
     soft.input = input
-    soft.onHide = { [weak self] in self?.stage.becomeFirstResponder() }
+    soft.onVisibility = { [weak self] shown in
+      guard let self, !self.closed else { return }
+      self.hud.keyboard = shown
+      self.view.setNeedsLayout()
+      if !shown { self.stage.becomeFirstResponder() }
+    }
     view.addSubview(soft)
     view.addSubview(statsLabel)
     note.numberOfLines = 0
@@ -90,8 +108,11 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     view.addSubview(status)
     view.addSubview(hud)
     statsLabel.isHidden = !options.stats
+    hud.stats = options.stats
+    hud.floatingAvailable = pip.supported
     hud.isHidden = true
     hud.capture = capture
+    hud.pasteAvailable = fileClipboard != nil
     hud.onAction = { [weak self] in self?.act($0) }
     status.onCancel = { [weak self] in self?.session.finish("user") }
     renderer.onSize = { [weak self] s in
@@ -144,12 +165,17 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     renderer.layer.drawableSize = CGSize(width: (r.width * scale).rounded(), height: (r.height * scale).rounded())
     CATransaction.commit()
     status.frame = b
-    let s = hud.sizeThatFits(CGSize(width: b.width - 32, height: b.height))
-    hud.frame = CGRect(x: ((b.width - s.width) / 2).rounded(), y: max(view.safeAreaInsets.top, 16), width: s.width, height: s.height)
+    let safe = view.safeAreaLayoutGuide.layoutFrame
+    let available = safe.insetBy(dx: 12, dy: 12)
+    let keyboardTop = view.keyboardLayoutGuide.layoutFrame.minY
+    let menuBottom = keyboardTop > available.minY ? min(available.maxY, keyboardTop - 8) : available.maxY
+    let s = hud.sizeThatFits(CGSize(width: available.width, height: menuBottom - available.minY))
+    hud.frame = CGRect(x: safe.midX - s.width / 2, y: available.minY, width: s.width, height: s.height)
     statsLabel.sizeToFit()
     statsLabel.frame.origin = CGPoint(x: 12, y: b.height - statsLabel.bounds.height - 12)
-    let n = note.sizeThatFits(CGSize(width: min(b.width - 64, 560), height: b.height))
-    note.frame = CGRect(x: ((b.width - n.width) / 2).rounded(), y: hud.isHidden ? 24 : hud.frame.maxY + 12, width: n.width, height: n.height)
+    let n = note.sizeThatFits(CGSize(width: max(0, min(safe.width - 32, 560)), height: safe.height))
+    let noteY = hud.isHidden ? available.minY : min(hud.frame.maxY + 12, menuBottom - n.height)
+    note.frame = CGRect(x: safe.midX - n.width / 2, y: max(available.minY, noteY), width: n.width, height: n.height)
     soft.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
   }
 
@@ -190,7 +216,9 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
 
   private func hostSaid(_ m: [String: Any]) {
     switch m["type"] as? String {
-    case "clipboardcaps": input.clipboard = m["available"] as? Bool ?? false
+    case "clipboardcaps":
+      input.clipboard = m["available"] as? Bool ?? false
+      hud.pasteAvailable = input.clipboard || fileClipboard != nil
     case "clipboard": input.hostCopied(m["text"] as? String ?? "")
     default: break
     }
@@ -200,6 +228,8 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     guard !closed else { return }
     closed = true
     pip.stop()
+    backgroundExit?.cancel()
+    fileTransfer?.cancel()
     input.end()
     link?.invalidate()
     link = nil
@@ -242,21 +272,57 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
       refreshChrome()
     case .stats:
       statsLabel.isHidden.toggle()
+      hud.stats = !statsLabel.isHidden
       updateStats()
       view.setNeedsLayout()
     case .secure: input.secureAttention()
     case .mic: toggleMic()
-    case .pip: floatAway()
+    case .pip:
+      if pip.active { pip.stop() } else { floatAway() }
+    case .paste:
+      guard session.open else { return }
+      input.pasteFromDevice()
     case .key(let u): input.tap(u)
     }
+  }
+
+  private func pasteFiles() -> Bool {
+    guard session.open else { return false }
+    if fileTransfer != nil {
+      say("El envío anterior todavía está en curso.")
+      return true
+    }
+    let providers = FileClipboard.fileProviders(in: .general)
+    guard !providers.isEmpty else { return false }
+    guard let fileClipboard else {
+      say("Vincula el receptor de archivos en los ajustes de este PC.")
+      return true
+    }
+    say("Enviando archivos al PC…")
+    fileTransfer = Task { [weak self] in
+      defer { self?.fileTransfer = nil }
+      do {
+        let count = try await fileClipboard.send(providers)
+        guard !Task.isCancelled, let self, self.session.open, !self.closed else { return }
+        if UIApplication.shared.applicationState == .active {
+          self.input.pasteFilesOnHost()
+        }
+        self.say(count == 1 ? "Archivo disponible en el portapapeles de Windows." : "Archivos disponibles en el portapapeles de Windows.")
+      } catch {
+        guard !Task.isCancelled else { return }
+        self?.say(error.localizedDescription)
+      }
+    }
+    return true
   }
 
   // MARK: - Ventana flotante
 
   private func floatAway() {
+    guard session.open else { return }
     guard pip.supported else { return say("Este iPad no permite la ventana flotante.") }
     if !hud.isHidden { toggleHud() }
-    pip.startAndLeave()
+    pip.start()
   }
 
   @objc private func swipedUp() { floatAway() }
@@ -327,23 +393,21 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     }
   }
 
-  private func keyDown(_ u: Int, _ text: String) {
+  private func keyDown(_ u: Int, _ text: String, unmodified: String? = nil) {
     pendingDown.removeValue(forKey: u)?.cancel()
+    pendingUp.remove(u)
     guard session.open, !shortcutsDown.contains(u), !input.isHeld(u) else { return }
     if shortcut(u) {
       shortcutsDown.insert(u)
       return
     }
-    if hud.isHidden || soft.isFirstResponder || Keys.isModifier(u) { input.down(u, text: text) }
+    if hud.isHidden || soft.isFirstResponder || Keys.isModifier(u) { input.down(u, text: text, unmodified: unmodified) }
     if !hud.isHidden && u == 0x29 { toggleHud() }
   }
 
   private func keyUp(_ u: Int) {
-    // Pulsacion mas corta que la espera del respaldo: se envia entera.
-    if let w = pendingDown.removeValue(forKey: u) {
-      w.cancel()
-      keyDown(u, "")
-    }
+    pendingDown.removeValue(forKey: u)?.cancel()
+    pendingUp.remove(u)
     uikitDown.remove(u)
     shortcutsDown.remove(u)
     input.up(u)
@@ -359,7 +423,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
       if u == 0x39 && down { noteCaps("de iPadOS, ignorado (alphaShift=\(k.modifierFlags.contains(.alphaShift)))") }
       if down {
         uikitDown.insert(u)
-        keyDown(u, k.characters)
+        keyDown(u, k.characters, unmodified: k.charactersIgnoringModifiers)
       } else {
         keyUp(u)
       }
@@ -368,6 +432,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   }
 
   private func watch(_ k: GCKeyboard) {
+    k.handlerQueue = .main
     k.keyboardInput?.keyChangedHandler = { [weak self] _, _, code, down in
       guard let self, self.session.open, UIApplication.shared.applicationState == .active else { return }
       let u = code.rawValue
@@ -377,13 +442,27 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
         return self.noteCaps("tecla fisica, \(self.input.caps ? "activado" : "desactivado")")
       }
       guard Keys.table[u] != nil else { return }
-      if !down { return self.keyUp(u) }
+      if !down {
+        if self.uikitDown.contains(u) { return }
+        if self.pendingDown[u] != nil {
+          self.pendingUp.insert(u)
+          return
+        }
+        return self.keyUp(u)
+      }
       // UIKit trae el caracter y va primero; si no llega, esta es la red.
-      guard !self.uikitDown.contains(u), self.pendingDown[u] == nil, !self.soft.isFirstResponder else { return }
+      guard !self.uikitDown.contains(u), !self.soft.isFirstResponder else { return }
+      if self.pendingUp.contains(u) {
+        self.keyDown(u, "")
+        self.keyUp(u)
+      }
+      guard self.pendingDown[u] == nil else { return }
       if Keys.isModifier(u) { return self.keyDown(u, "") }
       let w = DispatchWorkItem { [weak self] in
-        self?.pendingDown[u] = nil
-        self?.keyDown(u, "")
+        guard let self else { return }
+        let released = self.pendingUp.contains(u)
+        self.keyDown(u, "")
+        if released { self.keyUp(u) }
       }
       self.pendingDown[u] = w
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.012, execute: w)
@@ -393,6 +472,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private func releaseInput() {
     pendingDown.values.forEach { $0.cancel() }
     pendingDown = [:]
+    pendingUp = []
     uikitDown = []
     shortcutsDown = []
     indirectButtons = 0
@@ -443,10 +523,14 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
       self?.releaseButtons()
     }
     on(UIApplication.willResignActiveNotification) { [weak self] _ in self?.releaseInput() }
-    on(UIApplication.willEnterForegroundNotification) { [weak self] _ in self?.session.background(false) }
+    on(UIApplication.willEnterForegroundNotification) { [weak self] _ in
+      self?.backgroundExit?.cancel()
+      self?.backgroundExit = nil
+      self?.session.background(false)
+      self?.view.setNeedsLayout()
+    }
     on(UIApplication.didBecomeActiveNotification) { [weak self] _ in
       guard let self, !self.closed else { return }
-      if self.pip.active { self.pip.stop() }
       self.refreshChrome()
       if !self.soft.isFirstResponder { self.stage.becomeFirstResponder() }
     }
@@ -454,10 +538,13 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
       guard let self else { return }
       self.session.background(true)
       // Sin ventana flotante (no empezo o se cerro) la transmision termina.
-      DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+      self.backgroundExit?.cancel()
+      let timeout = DispatchWorkItem { [weak self] in
         guard let self, !self.closed, UIApplication.shared.applicationState == .background, !self.pip.active else { return }
         self.session.finish("background")
       }
+      self.backgroundExit = timeout
+      DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: timeout)
     }
   }
 
@@ -507,6 +594,10 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     let wheel = add(UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:))), [])
     wheel.allowedScrollTypesMask = .all
     wheel.maximumNumberOfTouches = 0
+
+    let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))
+    pinch.delegate = self
+    stage.addGestureRecognizer(pinch)
 
     let menu = add(UITapGestureRecognizer(target: self, action: #selector(menuTap)), direct)
     menu.numberOfTouchesRequired = 3
@@ -565,6 +656,24 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     case .changed: input.move(to: local(p), in: videoRect.size)
     case .ended, .cancelled, .failed: input.button(1, false)
     default: break
+    }
+  }
+
+  @objc private func pinched(_ g: UIPinchGestureRecognizer) {
+    guard session.open else { return }
+    switch g.state {
+    case .began, .changed:
+      if g.state == .began { pinchSteps = 0 }
+      glide = .zero
+      guard g.scale.isFinite, g.scale > 0 else { return }
+      pinchSteps += log(Double(g.scale)) / log(1.1)
+      g.scale = 1
+      let steps = Int(min(max(pinchSteps.rounded(.towardZero), -8), 8))
+      guard steps != 0 else { return }
+      pinchSteps -= Double(steps)
+      input.zoom(steps)
+    default:
+      pinchSteps = 0
     }
   }
 
@@ -650,7 +759,7 @@ final class KeyStage: UIView {
 /// Teclado en pantalla, solo cuando se pide desde el menu.
 final class SoftKeyboard: UIView, UIKeyInput {
   var input: Input?
-  var onHide: (() -> Void)?
+  var onVisibility: ((Bool) -> Void)?
   var autocorrectionType: UITextAutocorrectionType = .no
   var autocapitalizationType: UITextAutocapitalizationType = .none
   var spellCheckingType: UITextSpellCheckingType = .no
@@ -661,9 +770,17 @@ final class SoftKeyboard: UIView, UIKeyInput {
   var hasText: Bool { true }
   func insertText(_ t: String) { input?.text(t) }
   func deleteBackward() { input?.tap(0x2a) }
+  override func becomeFirstResponder() -> Bool {
+    let ok = super.becomeFirstResponder()
+    if ok { onVisibility?(true) }
+    return ok
+  }
   override func resignFirstResponder() -> Bool {
     let ok = super.resignFirstResponder()
-    if ok { DispatchQueue.main.async { self.onHide?() } }
+    if ok { DispatchQueue.main.async { [weak self] in
+      guard let self, !self.isFirstResponder else { return }
+      self.onVisibility?(false)
+    } }
     return ok
   }
 }
@@ -726,7 +843,7 @@ final class StatusView: UIView {
 
 /// El menu flotante: tres dedos o ⌃⌥M.
 final class Hud: UIView {
-  enum Action { case close, quit, smaller, bigger, keyboard, capture, mic, pip, stats, secure, key(Int) }
+  enum Action { case close, quit, smaller, bigger, keyboard, capture, mic, pip, stats, paste, secure, key(Int) }
   var onAction: ((Action) -> Void)?
   var capture = true { didSet { captureButton.isSelected = capture } }
   var mic = false {
@@ -735,9 +852,25 @@ final class Hud: UIView {
       micButton.configuration?.image = UIImage(systemName: mic ? "mic.fill" : "mic.slash")
     }
   }
+  var keyboard = false { didSet { keyboardButton.isSelected = keyboard } }
+  var stats = false { didSet { statsButton.isSelected = stats } }
+  var floating = false { didSet { floatingButton.isSelected = floating } }
+  var floatingAvailable = true { didSet { floatingButton.isEnabled = floatingAvailable } }
+  var pasteAvailable = false { didSet { pasteButton.isEnabled = pasteAvailable } }
+  private lazy var keyboardButton = make("keyboard", "Teclado", .keyboard, toggle: true)
+  private lazy var floatingButton = make("pip.enter", "Flotante", .pip, toggle: true)
+  private lazy var statsButton = make("chart.bar", "Estadísticas", .stats, toggle: true)
+  private lazy var pasteButton = small("Pegar del iPad", .paste)
   private lazy var micButton = make("mic.slash", "Micrófono", .mic, toggle: true)
   private let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterialDark))
+  private let scroll = UIScrollView()
   private let stack = UIStackView()
+  private let hint = UILabel()
+  private var groups: [[UIButton]] = []
+  private var rowWidth: CGFloat = 0
+  private var rows: [[UIButton]] = []
+  private let inset: CGFloat = 16
+  private let gap: CGFloat = 4
   private lazy var captureButton = make("cursorarrow.rays", "Capturar mouse", .capture, toggle: true)
 
   override init(frame: CGRect) {
@@ -746,51 +879,105 @@ final class Hud: UIView {
     layer.cornerCurve = .continuous
     clipsToBounds = true
     blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    blur.isUserInteractionEnabled = false
     addSubview(blur)
 
-    let main = row([
+    let main = [
       make("chevron.up", "Ocultar", .close), make("minus.magnifyingglass", "Reducir escala", .smaller),
-      make("plus.magnifyingglass", "Aumentar escala", .bigger), make("keyboard", "Teclado", .keyboard), captureButton, micButton, make("pip.enter", "Flotante", .pip),
-      make("chart.bar", "Estadísticas", .stats), make("rectangle.portrait.and.arrow.right", "Salir", .quit),
-    ])
-    main.spacing = 8
+      make("plus.magnifyingglass", "Aumentar escala", .bigger), keyboardButton, captureButton, micButton, floatingButton,
+      statsButton, make("rectangle.portrait.and.arrow.right", "Salir", .quit),
+    ]
     let keys: [(String, Action)] = [("Esc", .key(0x29))] + (1...12).map { ("F\($0)", .key(0x39 + $0)) }
     let extra: [(String, Action)] = [
       ("Tab", .key(0x2b)), ("Win", .key(0xe3)), ("Supr", .key(0x4c)), ("Inicio", .key(0x4a)), ("Fin", .key(0x4d)), ("Re Pág", .key(0x4b)),
       ("Av Pág", .key(0x4e)), ("Impr", .key(0x46)), ("Ctrl+Alt+Supr", .secure),
     ]
-    let hint = UILabel()
+    groups = [main, keys.map { small($0.0, $0.1) }, extra.map { small($0.0, $0.1) } + [pasteButton]]
+    pasteButton.isEnabled = pasteAvailable
+
     hint.text = "Menú: toca con tres dedos o ⌃⌥M  ·  Ventana flotante: desliza tres dedos hacia arriba  ·  Escala: ⌃⌥↑ y ⌃⌥↓  ·  Esc: ⌘."
     hint.font = .preferredFont(forTextStyle: .footnote)
+    hint.adjustsFontForContentSizeCategory = true
     hint.textColor = .secondaryLabel
     hint.textAlignment = .center
     hint.numberOfLines = 0
-    for v in [main, row(keys.map { small($0.0, $0.1) }), row(extra.map { small($0.0, $0.1) }), hint] { stack.addArrangedSubview(v) }
     stack.axis = .vertical
     stack.alignment = .center
-    stack.spacing = 12
+    stack.spacing = 8
     stack.translatesAutoresizingMaskIntoConstraints = false
-    addSubview(stack)
-    let bottom = stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16)
-    let right = stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16)
-    bottom.priority = .defaultHigh
-    right.priority = .defaultHigh
+    scroll.contentInsetAdjustmentBehavior = .never
+    scroll.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    scroll.frame = bounds
+    addSubview(scroll)
+    scroll.addSubview(stack)
+    let content = scroll.contentLayoutGuide
     NSLayoutConstraint.activate([
-      stack.topAnchor.constraint(equalTo: topAnchor, constant: 16), stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16), bottom, right,
+      stack.topAnchor.constraint(equalTo: content.topAnchor, constant: inset),
+      stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -inset),
+      stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: inset),
+      stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -inset),
+      stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -2 * inset),
     ])
   }
+
   required init?(coder: NSCoder) { fatalError() }
 
   override func sizeThatFits(_ s: CGSize) -> CGSize {
-    let t = stack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
-    return CGSize(width: min(t.width + 32, s.width), height: t.height + 32)
+    guard s.width >= 2 * inset + 44, s.height > 0 else { return .zero }
+    let ideal = groups.map { group in
+      group.reduce(0) { $0 + buttonWidth($1) } + CGFloat(group.count - 1) * gap
+    }.max() ?? 0
+    let width = min(ideal, s.width - 2 * inset).rounded(.down)
+    if rowWidth != width { arrangeRows(in: width) }
+    let controlsHeight = rows.reduce(CGFloat.zero) { total, row in
+      let height = row.map { max(44, $0.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height) }.max() ?? 0
+      return total + height
+    }
+    let hintHeight = hint.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+    let height = ceil(controlsHeight + CGFloat(rows.count) * stack.spacing + hintHeight) + 2 * inset
+    scroll.isScrollEnabled = height > s.height
+    if !scroll.isScrollEnabled { scroll.setContentOffset(.zero, animated: false) }
+    return CGSize(width: width + 2 * inset, height: min(height, s.height))
   }
 
-  private func row(_ v: [UIView]) -> UIStackView {
-    let s = UIStackView(arrangedSubviews: v)
-    s.spacing = 4
-    s.alignment = .center
-    return s
+  private func buttonWidth(_ button: UIButton) -> CGFloat {
+    max(44, ceil(button.intrinsicContentSize.width))
+  }
+
+  private func arrangeRows(in width: CGFloat) {
+    rowWidth = width
+    rows.removeAll()
+    for view in stack.arrangedSubviews {
+      if let row = view as? UIStackView { row.arrangedSubviews.forEach { $0.removeFromSuperview() } }
+      view.removeFromSuperview()
+    }
+    for group in groups {
+      var buttons: [UIButton] = []
+      var used: CGFloat = 0
+      for button in group {
+        let w = buttonWidth(button)
+        if !buttons.isEmpty && used + gap + w > width {
+          addRow(buttons)
+          buttons = []
+          used = 0
+        }
+        used += (buttons.isEmpty ? 0 : gap) + w
+        buttons.append(button)
+      }
+      if !buttons.isEmpty { addRow(buttons) }
+    }
+    hint.preferredMaxLayoutWidth = width
+    stack.addArrangedSubview(hint)
+    hint.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+  }
+
+  private func addRow(_ buttons: [UIButton]) {
+    rows.append(buttons)
+    let row = UIStackView(arrangedSubviews: buttons)
+    row.spacing = gap
+    row.alignment = .center
+    stack.addArrangedSubview(row)
+    row.widthAnchor.constraint(lessThanOrEqualToConstant: rowWidth).isActive = true
   }
 
   private func make(_ icon: String, _ title: String, _ a: Action, toggle: Bool = false) -> UIButton {
@@ -804,11 +991,15 @@ final class Hud: UIView {
     c.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10)
     let b = UIButton(configuration: c, primaryAction: UIAction { [weak self] _ in self?.onAction?(a) })
     b.isPointerInteractionEnabled = true
+    b.titleLabel?.adjustsFontForContentSizeCategory = true
+    b.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+    b.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
     if case .quit = a { b.configuration?.baseForegroundColor = .systemRed }
     if toggle {
       b.configurationUpdateHandler = { b in
         b.configuration?.background.backgroundColor = b.isSelected ? UIColor.white.withAlphaComponent(0.18) : .clear
         b.configuration?.background.cornerRadius = 10
+        b.accessibilityValue = b.isSelected ? "Activado" : "Desactivado"
       }
     }
     return b

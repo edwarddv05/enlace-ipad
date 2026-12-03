@@ -96,6 +96,29 @@ enum Keys {
   /// Acentos que esperan otra letra: van por posicion y los compone el PC.
   static let accents: Set<String> = ["\u{b4}", "`", "\u{a8}", "^", "~", "\u{2c6}", "\u{2dc}"]
 
+  static func localAccent(_ raw: String, unmodified: String, mods: Mods) -> String? {
+    guard !mods.ctrl, !mods.meta else { return nil }
+    if ["´", "¨", "ˆ", "˜"].contains(raw), unmodified != " " { return raw }
+    guard raw.isEmpty else { return nil }
+    switch unmodified {
+    case "'": return "´"
+    case "\"": return "¨"
+    default: return accents.contains(unmodified) ? unmodified : nil
+    }
+  }
+
+  static func completeAccent(_ accent: String, text: String, base: String, upper: Bool) -> String? {
+    let raw = text.precomposedStringWithCanonicalMapping
+    guard base.count == 1, base.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value < 0xf700 }) else { return nil }
+    if !raw.isEmpty && raw.lowercased() != base.lowercased() { return cased(raw, upper: upper) }
+    if base == " " { return accent }
+    let marks = ["´": "\u{301}", "`": "\u{300}", "¨": "\u{308}", "^": "\u{302}", "ˆ": "\u{302}", "~": "\u{303}", "˜": "\u{303}"]
+    guard let mark = marks[accent] else { return accent + raw }
+    let unaccented = cased(raw.isEmpty ? base : raw, upper: upper)
+    let composed = (unaccented + mark).precomposedStringWithCanonicalMapping
+    return composed.unicodeScalars.count == 1 ? composed : accent + unaccented
+  }
+
   /// Que caracter acompana a una tecla, o ninguno si cuenta su posicion.
   /// leftAlt: solo esta pulsada la Option izquierda.
   /// caps: Bloq Mayus segun la tecla fisica, no segun iPadOS.

@@ -11,15 +11,19 @@ final class Pip: NSObject, AVPictureInPictureControllerDelegate, AVPictureInPict
   var onActive: ((Bool) -> Void)?
   /// En el hilo principal: el PiP pide el primer cuadro completo.
   var onNeedKey: (() -> Void)?
+  var onUnavailable: (() -> Void)?
   /// En el hilo principal: se cerro desde la ventana (no para volver a la app).
   var onClosed: (() -> Void)?
   private var controller: AVPictureInPictureController?
   private let lock = NSLock()
   private var feeding = false
   private var needKey = true
-  private var failures = 0
+  private var primed = false
   private var restoring = false
-  private var goHome = false
+  private var wantsStart = false
+  private var starting = false
+  private var possible: NSKeyValueObservation?
+  private var startTimeout: DispatchWorkItem?
   private(set) var active = false
 
   override init() {
@@ -38,18 +42,43 @@ final class Pip: NSObject, AVPictureInPictureControllerDelegate, AVPictureInPict
     c.canStartPictureInPictureAutomaticallyFromInline = true
     c.requiresLinearPlayback = true
     controller = c
+    possible = c.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] _, _ in
+      DispatchQueue.main.async { self?.startIfPossible() }
+    }
   }
 
   var supported: Bool { controller != nil }
 
-  /// Gesto de tres dedos: PiP y a la pantalla de inicio.
-  func startAndLeave() {
-    guard let controller, !active else { return }
-    goHome = true
+  func start() {
+    guard supported, !active, !starting, !wantsStart else { return }
+    wantsStart = true
+    onNeedKey?()
+    startIfPossible()
+    guard wantsStart else { return }
+    let timeout = DispatchWorkItem { [weak self] in
+      guard let self, self.wantsStart else { return }
+      self.clearStartRequest()
+      self.onUnavailable?()
+    }
+    startTimeout = timeout
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: timeout)
+  }
+
+  private func startIfPossible() {
+    guard wantsStart, let controller, controller.isPictureInPicturePossible else { return }
+    clearStartRequest()
+    starting = true
     controller.startPictureInPicture()
   }
 
+  private func clearStartRequest() {
+    wantsStart = false
+    startTimeout?.cancel()
+    startTimeout = nil
+  }
+
   func stop() {
+    clearStartRequest()
     controller?.stopPictureInPicture()
   }
 
@@ -58,51 +87,59 @@ final class Pip: NSObject, AVPictureInPictureControllerDelegate, AVPictureInPict
   func enqueue(_ s: CMSampleBuffer, key: Bool) -> Bool {
     lock.lock()
     defer { lock.unlock() }
-    guard feeding, failures < 3 else { return true }
+    guard supported else { return true }
     if layer.status == .failed {
-      failures += 1
       NSLog("[Enlace] PiP: la capa fallo (\(layer.error?.localizedDescription ?? "?"))")
       layer.flush()
+      primed = false
       needKey = true
     }
+    guard feeding || !primed else { return true }
     if needKey && !key { return false }
-    needKey = false
+    guard layer.isReadyForMoreMediaData else {
+      needKey = true
+      return false
+    }
     if let a = CMSampleBufferGetSampleAttachmentsArray(s, createIfNecessary: true), CFArrayGetCount(a) > 0 {
       let d = unsafeBitCast(CFArrayGetValueAtIndex(a, 0), to: CFMutableDictionary.self)
       CFDictionarySetValue(d, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(), Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
     }
-    if layer.isReadyForMoreMediaData { layer.enqueue(s) }
+    layer.enqueue(s)
+    primed = true
+    needKey = false
     return true
   }
 
   private func feed(_ on: Bool) {
     lock.lock()
+    defer { lock.unlock() }
     feeding = on
+    if !on { primed = false }
     needKey = true
-    failures = 0
-    lock.unlock()
-    if on { layer.flush() } else { layer.flushAndRemoveImage() }
   }
 
   // MARK: - AVPictureInPictureControllerDelegate
-
   func pictureInPictureControllerWillStartPictureInPicture(_ c: AVPictureInPictureController) {
-    active = true
+    clearStartRequest()
+    starting = true
     restoring = false
     feed(true)
-    onActive?(true)
     onNeedKey?()
   }
 
   func pictureInPictureControllerDidStartPictureInPicture(_ c: AVPictureInPictureController) {
-    guard goHome else { return }
-    goHome = false
-    // Lo mismo que el gesto de inicio de iPadOS (app instalada a mano, no de la App Store).
-    UIApplication.shared.perform(NSSelectorFromString("suspend"))
+    starting = false
+    active = true
+    onActive?(true)
   }
 
   func pictureInPictureController(_ c: AVPictureInPictureController, failedToStartPictureInPictureWithError e: Error) {
-    goHome = false
+    clearStartRequest()
+    starting = false
+    active = false
+    feed(false)
+    onActive?(false)
+    onUnavailable?()
     NSLog("[Enlace] PiP no empezo: \(e)")
   }
 
@@ -114,6 +151,7 @@ final class Pip: NSObject, AVPictureInPictureControllerDelegate, AVPictureInPict
   }
 
   func pictureInPictureControllerDidStopPictureInPicture(_ c: AVPictureInPictureController) {
+    starting = false
     active = false
     feed(false)
     onActive?(false)

@@ -5,7 +5,9 @@ import UIKit
 final class Input {
   var send: (([String: Any]) -> Void)?
   /// El host sincroniza el portapapeles.
-  var clipboard = false
+  var clipboard = false { didSet { if !clipboard { pasteSeen = nil } } }
+  var onPasteUnavailable: (() -> Void)?
+  var onPasteFiles: (() -> Bool)?
   private var held: [(usage: Int, msg: [String: Any])] = []
   private var buttons = Set<Int>()
   private var lastBeatHeld = false
@@ -16,6 +18,7 @@ final class Input {
   /// Teclas cuyo soltado ya se envio o no debe enviarse.
   private var swallow = Set<Int>()
   private var pasteSeen: Int?
+  private var pendingAccent: String?
   /// Bloq Mayus segun la tecla fisica (GameController), no segun iPadOS.
   private(set) var caps = false
   private var dx = 0.0, dy = 0.0, wx = 0.0, wy = 0.0
@@ -56,12 +59,17 @@ final class Input {
   // MARK: - Teclado
 
   /// Pulsacion fisica. false = atajo de la app, no va al PC.
-  func down(_ usage: Int, text: String) {
+  func down(_ usage: Int, text: String, unmodified: String? = nil) {
     guard let k = Keys.table[usage], !isHeld(usage), !swallow.contains(usage) else { return }
     let m = mods
     // iPadOS entrega pulsaciones de Bloq Mayus que nadie hizo: solo cuenta
     // la tecla fisica, por toggleCaps.
     if usage == 0x39 { return }
+    if usage == 0x19, m.meta != m.ctrl, !m.alt, !m.shift, onPasteFiles?() == true {
+      swallow.insert(usage)
+      if m.meta { releaseMods() }
+      return
+    }
     if m.meta && !m.ctrl && !m.alt && !m.shift {
       if usage == 0x37 {  // ⌘. = Esc, como en todo iPadOS.
         swallow.insert(usage)
@@ -81,7 +89,24 @@ final class Input {
       swallow.insert(usage)
       return paste(injectCtrl: false)
     }
-    let t = Keys.typed(k, text: text, mods: m, leftAlt: isHeld(0xe2) && !isHeld(0xe6), caps: caps)
+    let normalized = text.precomposedStringWithCanonicalMapping
+    if let unmodified, let accent = Keys.localAccent(normalized, unmodified: unmodified, mods: m) {
+      pendingAccent = accent
+      swallow.insert(usage)
+      stopRepeat()
+      return
+    }
+    if !Keys.isModifier(usage), let accent = pendingAccent {
+      pendingAccent = nil
+      if !m.ctrl, !m.meta, !m.alt, let base = unmodified ?? k.us?[m.shift ? 1 : 0],
+        let composed = Keys.completeAccent(accent, text: normalized, base: base, upper: m.shift != caps) {
+        swallow.insert(usage)
+        stopRepeat()
+        self.text(composed)
+        return
+      }
+    }
+    let t = Keys.typed(k, text: normalized, mods: m, leftAlt: isHeld(0xe2) && !isHeld(0xe6), caps: caps)
     var next = m
     if Keys.ctrl.contains(usage) { next.ctrl = true }
     if Keys.shift.contains(usage) { next.shift = true }
@@ -117,6 +142,7 @@ final class Input {
   }
 
   func releaseAll() {
+    pendingAccent = nil
     stopRepeat()
     held.reversed().forEach { up($0.usage) }
     buttons.forEach { button($0, false) }
@@ -151,6 +177,13 @@ final class Input {
 
   /// El paso de escala de EscalaPantalla en el PC.
   func scale(_ dir: Int) { withoutMods { chord([0xe0, 0xe2, 0xe1], dir > 0 ? 0x69 : 0x68) } }
+
+  func zoom(_ steps: Int) {
+    let addCtrl = !mods.ctrl
+    if addCtrl { down(0xe0, text: "") }
+    emit(["type": "mousewheel", "delta": steps * 120])
+    if addCtrl { up(0xe0) }
+  }
 
   func secureAttention() { emit(["type": "secureattention"]) }
 
@@ -199,10 +232,25 @@ final class Input {
   /// changeCount no lee el contenido: iPadOS solo pregunta al leerlo.
   private var pasteboardIsNew: Bool { UIPasteboard.general.hasStrings && UIPasteboard.general.changeCount != pasteSeen }
 
-  private func paste(injectCtrl: Bool) {
-    let t = pasteboardIsNew ? UIPasteboard.general.string ?? "" : ""
-    pasteSeen = UIPasteboard.general.changeCount
-    emit(["type": "clipboardpaste", "text": String(t.prefix(100_000)), "injectCtrl": injectCtrl])
+  func pasteFilesOnHost() { withoutMods { chord([0xe0], 0x19) } }
+
+  func pasteFromDevice() {
+    if onPasteFiles?() == true { return }
+    guard clipboard else {
+      onPasteUnavailable?()
+      return
+    }
+    withoutMods { paste(injectCtrl: true, allowHostPaste: false) }
+  }
+
+  private func paste(injectCtrl: Bool, allowHostPaste: Bool = true) {
+    let t = pasteboardIsNew || !allowHostPaste ? UIPasteboard.general.string ?? "" : ""
+    guard allowHostPaste || !t.isEmpty else {
+      onPasteUnavailable?()
+      return
+    }
+    if !t.isEmpty { pasteSeen = UIPasteboard.general.changeCount }
+    emit(["type": "clipboardpaste", "text": String(t.prefix(100_000)), "injectCtrl": injectCtrl || !mods.ctrl])
   }
 
   func hostCopied(_ t: String) {

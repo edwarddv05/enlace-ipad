@@ -113,6 +113,20 @@ final class CoreTests: XCTestCase {
     XCTAssertEqual(Hevc.nals(Data([0, 0, 1])).count, 0)
   }
 
+  func testPhysicalKeyboardAccents() {
+    let none = Mods()
+    XCTAssertEqual(Keys.localAccent("´", unmodified: "´", mods: none), "´")
+    XCTAssertEqual(Keys.localAccent("", unmodified: "'", mods: none), "´")
+    XCTAssertNil(Keys.localAccent("'", unmodified: "'", mods: none))
+    XCTAssertNil(Keys.localAccent("´", unmodified: " ", mods: none))
+    XCTAssertNil(Keys.localAccent("´", unmodified: "´", mods: Mods(ctrl: true)))
+    XCTAssertEqual(Keys.completeAccent("´", text: "á", base: "a", upper: false), "á")
+    XCTAssertEqual(Keys.completeAccent("´", text: "a", base: "a", upper: true), "Á")
+    XCTAssertEqual(Keys.completeAccent("´", text: " ", base: " ", upper: false), "´")
+    XCTAssertEqual(Keys.completeAccent("´", text: "z", base: "z", upper: false), "ź")
+    XCTAssertEqual(Keys.completeAccent("´", text: "1", base: "1", upper: false), "´1")
+  }
+
   func testKeys() throws {
     let a = try XCTUnwrap(Keys.table[0x04]), two = try XCTUnwrap(Keys.table[0x1f]), semi = try XCTUnwrap(Keys.table[0x33])
     let quote = try XCTUnwrap(Keys.table[0x34]), space = try XCTUnwrap(Keys.table[0x2c]), up = try XCTUnwrap(Keys.table[0x52])
