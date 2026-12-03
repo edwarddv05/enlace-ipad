@@ -1,9 +1,65 @@
+diff --git a/backend/src/common/PrivilegedPlace.cpp b/backend/src/common/PrivilegedPlace.cpp
+index ef113e3..5d0f426 100644
+--- a/backend/src/common/PrivilegedPlace.cpp
++++ b/backend/src/common/PrivilegedPlace.cpp
+@@ -670,7 +670,7 @@ bool ensureLocked(const QString& path, win::Dir kind, const QString& readerSid,
+ }
+ 
+ /// host-data\logs\<sid>, checked or made with each directory above it.
+-QString privilegedLogDir(const QString& readerSid)
++QString privilegedLogDir(const QString& readerSid, const QString& leaf = QStringLiteral("logs"))
+ {
+     QString sid = currentUserSid();
+     if (!readerSid.isEmpty()) {
+@@ -692,7 +692,7 @@ QString privilegedLogDir(const QString& readerSid)
+     if (base.isEmpty()) return {};
+     const QStringList trusted = trustedSids();
+     const QString hostData = hostDataUnder(base);
+-    const QString logs = hostData + QStringLiteral("\\logs");
++    const QString logs = hostData + QLatin1Char('\\') + leaf;
+     const QString mine = logs + QLatin1Char('\\') + sid;
+     if (!ensureLocked(hostData, win::Dir::HostData, {}, trusted) ||
+         !ensureLocked(logs, win::Dir::HostData, {}, trusted) ||
+@@ -1044,6 +1044,16 @@ QString logDir(const QString& readerSid)
+ #endif
+ }
+ 
++QString fileClipboardDir(const QString& readerSid)
++{
++#ifdef Q_OS_WIN
++    if (isPrivileged())
++        return readerSid.isEmpty() ? QString() : privilegedLogDir(readerSid, QStringLiteral("enlace-clipboard"));
++#endif
++    Q_UNUSED(readerSid);
++    return userDataDir() + QStringLiteral("/enlace-clipboard");
++}
++
+ QString crashDir()
+ {
+     if (!isPrivileged()) {
+diff --git a/backend/src/common/PrivilegedPlace.h b/backend/src/common/PrivilegedPlace.h
+index d7127d5..9a4a2e8 100644
+--- a/backend/src/common/PrivilegedPlace.h
++++ b/backend/src/common/PrivilegedPlace.h
+@@ -61,6 +61,9 @@ bool isPrivileged();
+ /// used otherwise. Empty result: no place could be had (said on stderr).
+ QString logDir(const QString& readerSid = QString());
+ 
++/// Storage for clipboard files, readable by the Windows account that pastes them.
++QString fileClipboardDir(const QString& readerSid);
++
+ /// The directory this process writes its crash dumps to, made if missing.
+ /// Empty: no place could be had.
+ QString crashDir();
 diff --git a/backend/src/streaming/DataChannelRelay.cpp b/backend/src/streaming/DataChannelRelay.cpp
-index 426b2ad..e34dd43 100644
+index 426b2ad..c6a3edf 100644
 --- a/backend/src/streaming/DataChannelRelay.cpp
 +++ b/backend/src/streaming/DataChannelRelay.cpp
-@@ -19,6 +19,20 @@
+@@ -17,8 +17,22 @@
+ 
+ #include "DataChannelRelay.h"
  #include "common/PrivilegedPlace.h"
++#include "common/OwnerAccount.h"
  #include "AudioPathLog.h"
  #include "ClipboardBridge.h"
 +
@@ -16,14 +72,31 @@ index 426b2ad..e34dd43 100644
 +#include <QMimeData>
 +#include <QRegularExpression>
 +#include <QSet>
-+#include <QStandardPaths>
 +#include <QTemporaryDir>
 +#include <QUrl>
 +#include <QtEndian>
  #include "InputActivity.h"
  #include "InputMessageCodec.h"
  #include "PacketMarking.h"
-@@ -470,6 +484,181 @@ static bool patchHevcKeyframe(QByteArray& data)
+@@ -59,6 +73,17 @@ extern "C" {
+ #include <random>
+ #include <cstring>
+ 
++#ifdef Q_OS_WIN
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#include <wtsapi32.h>
++#endif
++
+ // ============================================================================
+ // HEVC VPS/SPS patching helpers
+ // Chrome Windows HEVC decoder may produce a black frame from the initial
+@@ -470,6 +495,195 @@ static bool patchHevcKeyframe(QByteArray& data)
  
  // ============================================================================
  
@@ -50,9 +123,23 @@ index 426b2ad..e34dd43 100644
 +    bool prepare(const QJsonArray& entries)
 +    {
 +        if (entries.isEmpty() || entries.size() > MaxFiles) return false;
-+        const QString cache = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
++        QString reader;
++#ifdef Q_OS_WIN
++        if (mw::place::isPrivileged()) {
++            DWORD session;
++            HANDLE user = nullptr;
++            if (ProcessIdToSessionId(GetCurrentProcessId(), &session) && WTSQueryUserToken(session, &user)) {
++                reader = mw::owneraccount::accountOf(user);
++                CloseHandle(user);
++            } else {
++                reader = mw::owneraccount::accountOfProcess(GetCurrentProcessId());
++            }
++            if (reader.isEmpty() || mw::owneraccount::isServiceAccount(reader)) return false;
++        }
++#endif
++        const QString cache = mw::place::fileClipboardDir(reader);
 +        if (cache.isEmpty()) return false;
-+        QDir root(cache + QStringLiteral("/enlace-clipboard"));
++        QDir root(cache);
 +        if (!QDir().mkpath(root.absolutePath())) return false;
 +        const auto expiry = QDateTime::currentDateTime().addDays(-7);
 +        for (const QFileInfo& dir : root.entryInfoList({QStringLiteral("files-*")}, QDir::Dirs | QDir::NoSymLinks)) {
@@ -205,7 +292,7 @@ index 426b2ad..e34dd43 100644
  DataChannelRelay::DataChannelRelay(IMediaEngine* engine, QObject* parent)
      : RelayBase(parent)
      , m_Shim(engine)
-@@ -1401,7 +1590,11 @@ void DataChannelRelay::createDataChannels()
+@@ -1401,7 +1615,11 @@ void DataChannelRelay::createDataChannels()
              if (m_ClipboardEnabled) {
                  // Advertise clipboard sync, then push the current host
                  // clipboard once so copy-before-connect pastes locally.
@@ -217,7 +304,7 @@ index 426b2ad..e34dd43 100644
                  try {
                      m_InputDc->send(std::string(kCaps));
                  } catch (const std::exception&) {}
-@@ -1949,6 +2142,10 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
+@@ -1949,6 +2167,10 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
      if (!InputMsg::allowed(type, m_InputPolicy)) return;
      // Somebody using the stream, for a booth's idle take-over (InputActivity).
      InputActivity::noteIfActivity(type);
