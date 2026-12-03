@@ -1,6 +1,6 @@
 import { requireNativeModule } from 'expo';
 
-export type App = { id: number; name: string; host: string; hostName: string };
+export type App = { id: number; name: string; host: string; hostName: string; hostOs?: string };
 export type End = {
   reason: 'user' | 'background' | 'error' | 'pin' | 'identity' | 'takeover' | 'revoked' | 'host-ended' | 'lost';
   message: string;
@@ -10,6 +10,7 @@ export type StartOptions = {
   url: string;
   hostId: string;
   host: string;
+  hostOs: string;
   appId: number;
   /** 0 = lo que admita la pantalla. */
   fps: number;

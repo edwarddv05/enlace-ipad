@@ -55,6 +55,7 @@ export async function stream(pc: Pc, app: App): Promise<End> {
     url: pc.url,
     hostId: pc.hostId,
     host: app.host,
+    hostOs: app.hostOs ?? '',
     appId: app.id,
     fps: s.fps,
     kbps: s.mbps * 1000,

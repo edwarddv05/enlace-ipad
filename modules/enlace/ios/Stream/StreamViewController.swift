@@ -53,6 +53,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     super.init(nibName: nil, bundle: nil)
     modalPresentationStyle = .fullScreen
     modalTransitionStyle = .crossDissolve
+    input.hostUsesCommand = session.config.hostOs == "macos"
     input.send = { [weak session] in session?.send($0) }
   }
 
@@ -216,7 +217,9 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private func hostSaid(_ m: [String: Any]) {
     switch m["type"] as? String {
     case "clipboardcaps":
-      input.clipboard = m["available"] as? Bool ?? false
+      let canInjectCommand = m["pasteModifier"] as? String == "meta"
+      if canInjectCommand { input.hostUsesCommand = true }
+      input.clipboard = (m["available"] as? Bool == true) && (!input.hostUsesCommand || canInjectCommand)
       fileClipboardAvailable = input.clipboard && (m["files"] as? Bool ?? false)
       hud.pasteAvailable = input.clipboard
     case "fileclipboardack": fileClipboard.acknowledge(m)

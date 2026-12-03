@@ -7,6 +7,7 @@ import WebRTC
 
 struct StreamConfig {
   var host: String
+  var hostOs: String
   var hostId: String
   var appId: Int
   var width: Int

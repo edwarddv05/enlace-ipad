@@ -247,7 +247,8 @@ final class Api: NSObject, URLSessionDelegate {
       let r = try await call("/api/hosts/\(Api.escape(uuid))/apps")
       for a in (r["apps"] ?? r["list"]) as? [[String: Any]] ?? [] {
         guard let id = a["id"] as? Int, let name = a["name"] as? String else { continue }
-        out.append(["id": id, "name": name, "host": uuid, "hostName": x["name"] as? String ?? ""])
+        out.append(["id": id, "name": name, "host": uuid, "hostName": x["name"] as? String ?? "",
+                    "hostOs": x["hostOs"] as? String ?? ""])
       }
     }
     return out

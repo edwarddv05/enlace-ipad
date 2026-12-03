@@ -4,6 +4,7 @@ import UIKit
 /// Lo que esta pulsado y lo que se le dice al PC. Solo en el hilo principal.
 final class Input {
   var send: (([String: Any]) -> Void)?
+  var hostUsesCommand = false
   /// El host sincroniza el portapapeles.
   var clipboard = false { didSet { if !clipboard { pasteSeen = nil } } }
   var onPasteUnavailable: (() -> Void)?
@@ -65,7 +66,8 @@ final class Input {
     // iPadOS entrega pulsaciones de Bloq Mayus que nadie hizo: solo cuenta
     // la tecla fisica, por toggleCaps.
     if usage == 0x39 { return }
-    if usage == 0x19, m.meta != m.ctrl, !m.alt, !m.shift, onPasteFiles?() == true {
+    let copyPasteModifier = m.meta != m.ctrl && (!hostUsesCommand || m.meta) && !m.alt && !m.shift
+    if usage == 0x19, copyPasteModifier, onPasteFiles?() == true {
       swallow.insert(usage)
       if m.meta { releaseMods() }
       return
@@ -75,17 +77,17 @@ final class Input {
         swallow.insert(usage)
         return withoutMods { self.tap(0x29) }
       }
-      if usage == 0x06 && clipboard {
+      if usage == 0x06 && clipboard && !hostUsesCommand {
         swallow.insert(usage)
         return withoutMods { self.chord([0xe0], 0x06) }
       }
-      if usage == 0x19 && clipboard {
+      if usage == 0x19 && clipboard && (!hostUsesCommand || pasteboardIsNew) {
         swallow.insert(usage)
         releaseMods()
         return paste(injectCtrl: true)
       }
     }
-    if usage == 0x19, clipboard, m.ctrl, !m.alt, !m.meta, !m.shift, pasteboardIsNew {
+    if usage == 0x19, clipboard, copyPasteModifier, m.ctrl, pasteboardIsNew {
       swallow.insert(usage)
       return paste(injectCtrl: false)
     }
@@ -232,7 +234,7 @@ final class Input {
   /// changeCount no lee el contenido: iPadOS solo pregunta al leerlo.
   private var pasteboardIsNew: Bool { UIPasteboard.general.hasStrings && UIPasteboard.general.changeCount != pasteSeen }
 
-  func pasteFilesOnHost() { withoutMods { chord([0xe0], 0x19) } }
+  func pasteFilesOnHost() { withoutMods { chord([hostUsesCommand ? 0xe3 : 0xe0], 0x19) } }
 
   func pasteFromDevice() {
     if onPasteFiles?() == true { return }

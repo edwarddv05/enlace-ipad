@@ -5,6 +5,7 @@ struct StartOptions: Record {
   @Field var url: String = ""
   @Field var hostId: String = ""
   @Field var host: String = ""
+  @Field var hostOs: String = ""
   @Field var appId: Int = 0
   @Field var fps: Int = 0
   @Field var kbps: Int = 50000
@@ -57,7 +58,7 @@ public class EnlaceModule: Module {
       let n = screen.nativeBounds.size
       let fps = o.fps > 0 ? min(o.fps, screen.maximumFramesPerSecond) : screen.maximumFramesPerSecond
       let c = StreamConfig(
-        host: o.host, hostId: o.hostId, appId: o.appId, width: Int(max(n.width, n.height)), height: Int(min(n.width, n.height)), fps: fps,
+        host: o.host, hostOs: o.hostOs, hostId: o.hostId, appId: o.appId, width: Int(max(n.width, n.height)), height: Int(min(n.width, n.height)), fps: fps,
         kbps: o.kbps, chroma444: o.chroma444)
       let vc = StreamViewController(
         session: StreamSession(api: api, config: c, renderer: renderer), renderer: renderer,
