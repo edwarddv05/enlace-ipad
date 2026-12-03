@@ -51,8 +51,35 @@ index d7127d5..9a4a2e8 100644
  /// The directory this process writes its crash dumps to, made if missing.
  /// Empty: no place could be had.
  QString crashDir();
+diff --git a/backend/src/streaming/ClipboardBridge.cpp b/backend/src/streaming/ClipboardBridge.cpp
+index 928e7d7..930694d 100644
+--- a/backend/src/streaming/ClipboardBridge.cpp
++++ b/backend/src/streaming/ClipboardBridge.cpp
+@@ -29,6 +29,7 @@
+ #include <QNetworkInterface>
+ #include <QPointer>
+ #include <QTimer>
++#include <QUrl>
+ #include <QtDebug>
+ 
+ #ifdef Q_OS_WIN
+@@ -166,7 +167,13 @@ void ClipboardBridge::relaySettledCopy()
+     const ClipboardSensitivity::HostCopyRead read = ClipboardSensitivity::readHostCopy({
+         &clipboardSequence,
+         [clipboard]() { return clipboard->mimeData(); },
+-        [clipboard]() { return clipboard->text(); },
++        [clipboard]() {
++            if (const QMimeData* data = clipboard->mimeData(); data && data->hasUrls()) {
++                for (const auto& url : data->urls())
++                    if (url.isLocalFile()) return QString();
++            }
++            return clipboard->text();
++        },
+     });
+ 
+     switch (read.kind) {
 diff --git a/backend/src/streaming/DataChannelRelay.cpp b/backend/src/streaming/DataChannelRelay.cpp
-index 426b2ad..c6a3edf 100644
+index 426b2ad..09b75da 100644
 --- a/backend/src/streaming/DataChannelRelay.cpp
 +++ b/backend/src/streaming/DataChannelRelay.cpp
 @@ -17,8 +17,22 @@
@@ -96,7 +123,7 @@ index 426b2ad..c6a3edf 100644
  // ============================================================================
  // HEVC VPS/SPS patching helpers
  // Chrome Windows HEVC decoder may produce a black frame from the initial
-@@ -470,6 +495,195 @@ static bool patchHevcKeyframe(QByteArray& data)
+@@ -470,6 +495,196 @@ static bool patchHevcKeyframe(QByteArray& data)
  
  // ============================================================================
  
@@ -276,6 +303,7 @@ index 426b2ad..c6a3edf 100644
 +        const auto dc = channel.lock();
 +        if (!dc || !dc->isOpen()) return;
 +        auto* mime = new QMimeData;
++        mime->setText(QString());
 +        mime->setUrls(urls);
 +        quint32 copy = qToLittleEndian<quint32>(1);
 +        mime->setData(QStringLiteral("application/x-qt-windows-mime;value=\"Preferred DropEffect\""),
@@ -292,7 +320,7 @@ index 426b2ad..c6a3edf 100644
  DataChannelRelay::DataChannelRelay(IMediaEngine* engine, QObject* parent)
      : RelayBase(parent)
      , m_Shim(engine)
-@@ -1401,7 +1615,11 @@ void DataChannelRelay::createDataChannels()
+@@ -1401,7 +1616,11 @@ void DataChannelRelay::createDataChannels()
              if (m_ClipboardEnabled) {
                  // Advertise clipboard sync, then push the current host
                  // clipboard once so copy-before-connect pastes locally.
@@ -304,7 +332,7 @@ index 426b2ad..c6a3edf 100644
                  try {
                      m_InputDc->send(std::string(kCaps));
                  } catch (const std::exception&) {}
-@@ -1949,6 +2167,10 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
+@@ -1949,6 +2168,10 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
      if (!InputMsg::allowed(type, m_InputPolicy)) return;
      // Somebody using the stream, for a booth's idle take-over (InputActivity).
      InputActivity::noteIfActivity(type);
