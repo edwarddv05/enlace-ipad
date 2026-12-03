@@ -52,27 +52,37 @@ def publish_clipboard(paths):
     user.OpenClipboard.argtypes = [wintypes.HWND]
     user.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
     user.SetClipboardData.restype = wintypes.HANDLE
+    user.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+    user.RegisterClipboardFormatW.restype = wintypes.UINT
     kernel.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
     kernel.GlobalAlloc.restype = wintypes.HGLOBAL
     kernel.GlobalLock.argtypes = [wintypes.HGLOBAL]
     kernel.GlobalLock.restype = ctypes.c_void_p
     kernel.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
     kernel.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    kernel.GlobalFree.restype = wintypes.HGLOBAL
 
     owner = user.CreateWindowExW(0, "STATIC", "Enlace", 0, 0, 0, 0, 0, None, None, None, None)
     if not owner:
         raise ctypes.WinError(ctypes.get_last_error())
-    handle = None
-    try:
-        data = drop_data(paths)
+    handles = {}
+
+    def allocate(format_id, data):
         handle = kernel.GlobalAlloc(0x0002, len(data))
         if not handle:
             raise ctypes.WinError(ctypes.get_last_error())
+        handles[format_id] = handle
         address = kernel.GlobalLock(handle)
         if not address:
             raise ctypes.WinError(ctypes.get_last_error())
         ctypes.memmove(address, data, len(data))
         kernel.GlobalUnlock(handle)
+
+    try:
+        allocate(15, drop_data(paths))
+        effect = user.RegisterClipboardFormatW("Preferred DropEffect")
+        if effect:
+            allocate(effect, (1).to_bytes(4, "little"))
         for _ in range(20):
             if user.OpenClipboard(owner):
                 break
@@ -80,14 +90,16 @@ def publish_clipboard(paths):
         else:
             raise ctypes.WinError(ctypes.get_last_error())
         try:
-            # CF_HDROP takes ownership of the movable memory on success.
-            if not user.EmptyClipboard() or not user.SetClipboardData(15, handle):
+            # SetClipboardData takes ownership of each successful allocation.
+            if not user.EmptyClipboard() or not user.SetClipboardData(15, handles[15]):
                 raise ctypes.WinError(ctypes.get_last_error())
-            handle = None
+            del handles[15]
+            if effect and user.SetClipboardData(effect, handles[effect]):
+                del handles[effect]
         finally:
             user.CloseClipboard()
     finally:
-        if handle:
+        for handle in handles.values():
             kernel.GlobalFree(handle)
         user.DestroyWindow(owner)
 
@@ -251,7 +263,7 @@ def credentials(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--listen", default="0.0.0.0")
+    parser.add_argument("--listen", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=47996)
     parser.add_argument("--invite", metavar="IP", help="Muestra la invitación para esta IP y termina.")
     args = parser.parse_args()
