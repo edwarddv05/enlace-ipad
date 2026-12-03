@@ -10,6 +10,8 @@ struct FileClipboard: Codable {
   private let token: String
   private static let maxBytes: Int64 = 256 * 1024 * 1024
   private static let maxFiles = 32
+  private static let internetLimit: Int64 = 90 * 1024 * 1024
+  private var online: Bool { fingerprint == "internet" }
 
   private struct Entry: Encodable {
     let name: String
@@ -23,18 +25,24 @@ struct FileClipboard: Codable {
 
   init(invite: String) throws {
     guard var parts = URLComponents(string: invite.trimmingCharacters(in: .whitespacesAndNewlines)),
-      parts.scheme == "https", let host = parts.host, !host.isEmpty, parts.port != nil,
+      parts.scheme == "https", let host = parts.host, !host.isEmpty,
       parts.path.isEmpty || parts.path == "/", parts.user == nil, parts.password == nil, parts.query == nil,
       let fragment = parts.fragment
     else { throw Self.error("La invitación del receptor de archivos no es válida.") }
     let secret = fragment.split(separator: ".", omittingEmptySubsequences: false)
-    guard secret.count == 2, secret[0].range(of: "^[0-9a-fA-F]{64}$", options: .regularExpression) != nil,
-      secret[1].range(of: "^[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil
-    else { throw Self.error("La invitación del receptor de archivos no es válida.") }
+    guard secret.count == 2, secret[1].range(of: "^[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil else {
+      throw Self.error("La invitación del receptor de archivos no es válida.")
+    }
+    let online = secret[0] == "internet"
+    let pinned = secret[0].range(of: "^[0-9a-fA-F]{64}$", options: .regularExpression) != nil
+    guard (online && parts.port == nil && host.contains(".") && host.range(of: "^[A-Za-z0-9.-]+$", options: .regularExpression) != nil)
+      || (pinned && parts.port != nil) else {
+      throw Self.error("La dirección del receptor no es válida.")
+    }
     fingerprint = secret[0].lowercased()
     token = String(secret[1])
     parts.fragment = nil
-    parts.path = "/clipboard/files"
+    parts.path = online ? "/clipboard/encrypted" : "/clipboard/files"
     guard let endpoint = parts.url else { throw Self.error("La dirección del receptor no es válida.") }
     url = endpoint
   }
@@ -95,10 +103,11 @@ struct FileClipboard: Codable {
     defer { try? output.close() }
 
     var entries: [Entry] = []
-    var remaining = Self.maxBytes
+    let limit = online ? Self.internetLimit : Self.maxBytes
+    var remaining = limit
     for file in files {
       try Task.checkCancellation()
-      let entry = try await Self.append(file, to: output, limit: remaining)
+      let entry = try await Self.append(file, to: output, limit: remaining, transferLimit: limit)
       entries.append(entry)
       remaining -= entry.size
     }
@@ -108,7 +117,7 @@ struct FileClipboard: Codable {
     return entries.count
   }
 
-  private static func append(_ file: Candidate, to output: FileHandle, limit: Int64) async throws -> Entry {
+  private static func append(_ file: Candidate, to output: FileHandle, limit: Int64, transferLimit: Int64) async throws -> Entry {
     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Entry, Error>) in
       let append: (URL?, Error?) -> Void = { url, failure in
         continuation.resume(with: Result {
@@ -119,14 +128,14 @@ struct FileClipboard: Codable {
           let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
           guard values.isRegularFile == true else { throw error("Selecciona archivos individuales en lugar de carpetas.") }
           guard let count = values.fileSize, count >= 0, Int64(count) <= limit else {
-            throw error("La transferencia supera el límite de 256 MB.")
+            throw error("La transferencia supera el límite de \(transferLimit / (1024 * 1024)) MB.")
           }
           let input = try FileHandle(forReadingFrom: url)
           defer { try? input.close() }
           var written: Int64 = 0
           while let block = try input.read(upToCount: 64 * 1024), !block.isEmpty {
             written += Int64(block.count)
-            guard written <= limit else { throw error("La transferencia supera el límite de 256 MB.") }
+            guard written <= limit else { throw error("La transferencia supera el límite de \(transferLimit / (1024 * 1024)) MB.") }
             try output.write(contentsOf: block)
           }
           var name = file.type == UTType.fileURL.identifier ? url.lastPathComponent : file.provider.suggestedName ?? url.lastPathComponent
@@ -155,6 +164,7 @@ struct FileClipboard: Codable {
     let session = URLSession(configuration: config, delegate: pin, delegateQueue: nil)
     defer { session.finishTasksAndInvalidate() }
     var request = URLRequest(url: url)
+    if online { return try await internetRequest(session: session, request: request, body: body, entries: entries) }
     request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
     let response: URLResponse
     if let body {
@@ -175,6 +185,79 @@ struct FileClipboard: Codable {
     default: throw Self.error("Windows no pudo preparar los archivos para pegarlos.")
     }
   }
+
+  private func internetRequest(session: URLSession, request: URLRequest, body: URL?, entries: [Entry]) async throws {
+    var request = request
+    let tokenKey = SymmetricKey(data: Data(token.utf8))
+    func derive(_ name: String) -> SymmetricKey {
+      let mac = HMAC<SHA256>.authenticationCode(for: Data(name.utf8), using: tokenKey)
+      return SymmetricKey(data: Data(mac))
+    }
+    let nonce = (0..<16).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max)) }.joined()
+    let upload = body.map { $0.deletingLastPathComponent().appendingPathComponent("encrypted") }
+    if let body, let upload {
+      try Self.encrypt(body, into: upload, entries: entries, key: derive("Enlace files v2 encryption"), nonce: nonce)
+      request.httpMethod = "POST"
+      request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+      let fileSize = try upload.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+      request.setValue(String(fileSize), forHTTPHeaderField: "Content-Length")
+    }
+    try Task.checkCancellation()
+    let stamp = String(Int(Date().timeIntervalSince1970))
+    let method = request.httpMethod ?? "GET"
+    let auth = derive("Enlace files v2 auth")
+    func signature(_ direction: String) -> String {
+      let fields = [direction, method, url.path, stamp, nonce].joined(separator: "\n")
+      return HMAC<SHA256>.authenticationCode(for: Data(fields.utf8), using: auth).map { String(format: "%02x", $0) }.joined()
+    }
+    request.setValue(stamp + "." + nonce + "." + signature("request"), forHTTPHeaderField: "X-Enlace-Auth")
+    request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+    let result: URLResponse
+    if let upload {
+      result = try await session.upload(for: request, fromFile: upload).1
+    } else {
+      result = try await session.data(for: request).1
+    }
+    let response = result as? HTTPURLResponse
+    switch response?.statusCode {
+    case 204:
+      guard response?.value(forHTTPHeaderField: "X-Enlace-Proof") == signature("response") else {
+        throw Self.error("El receptor no pudo demostrar su identidad.")
+      }
+    case 401: throw Self.error("La invitación no coincide con el receptor o los relojes no están sincronizados.")
+    case 413: throw Self.error("La transferencia por Internet supera 90 MB.")
+    default: throw Self.error("El receptor de archivos por Internet no está disponible o no pudo guardar los archivos.")
+    }
+  }
+
+  private static func encrypt(_ body: URL, into upload: URL, entries: [Entry], key: SymmetricKey, nonce: String) throws {
+    guard FileManager.default.createFile(atPath: upload.path, contents: nil) else {
+      throw error("No se pudo preparar el archivo cifrado.")
+    }
+    let output = try FileHandle(forWritingTo: upload)
+    defer { try? output.close() }
+    let input = try FileHandle(forReadingFrom: body)
+    defer { try? input.close() }
+    var index: UInt32 = 0
+    func record(_ block: Data) throws {
+      var aad = Data(nonce.utf8)
+      var ordinal = index.bigEndian
+      withUnsafeBytes(of: &ordinal) { aad.append(contentsOf: $0) }
+      let encrypted = try AES.GCM.seal(block, using: key, authenticating: aad)
+      guard let bytes = encrypted.combined else { throw error("No se pudo cifrar un bloque.") }
+      var length = UInt32(bytes.count).bigEndian
+      try output.write(contentsOf: withUnsafeBytes(of: &length) { Data($0) })
+      try output.write(contentsOf: bytes)
+      index += 1
+    }
+    try record(JSONEncoder().encode(entries))
+    while let block = try input.read(upToCount: 64 * 1024), !block.isEmpty {
+      try Task.checkCancellation()
+      try record(block)
+    }
+    try output.synchronize()
+  }
+
 }
 
 private final class FileReceiverPin: NSObject, URLSessionTaskDelegate {
@@ -188,6 +271,7 @@ private final class FileReceiverPin: NSObject, URLSessionTaskDelegate {
 
   func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                   completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+    if fingerprint == "internet" { return completionHandler(.performDefaultHandling, nil) }
     let source = challenge.protectionSpace
     guard source.authenticationMethod == NSURLAuthenticationMethodServerTrust,
       source.host == url.host, source.port == url.port,

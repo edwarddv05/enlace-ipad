@@ -6,6 +6,8 @@ import json
 from functools import partial
 from pathlib import Path
 import ssl
+import time
+import uuid
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
@@ -59,6 +61,58 @@ class FileClipboardTests(unittest.TestCase):
                     self.assertEqual([p.name for p in published][:2], ["informe á.pdf", "informe á (2).pdf"])
                     self.assertTrue(all(p.parent.parent == destination for p in published))
                     self.assertEqual(receiver.unique_name("CON.txt", set()), "_CON.txt")
+                finally:
+                    server.shutdown()
+                    thread.join()
+
+    def test_internet_encryption_and_replay(self):
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        with TemporaryDirectory() as work:
+            folder = Path(work)
+            token = b"test-shared-key"
+            remote = receiver.RemoteAuth(token)
+            published = []
+            handler = partial(receiver.Receiver, token=token, destination=folder, publish=published.extend, remote=remote)
+            with receiver.Server(("127.0.0.1", 0), handler, None) as server:
+                thread = Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    def request(method, nonce, blocks=None, corrupt=False):
+                        stamp = str(int(time.time()))
+                        auth = remote.signature("request", method, stamp, nonce)
+                        headers = {"X-Enlace-Auth": f"{stamp}.{nonce}.{auth}"}
+                        body = None
+                        if blocks is not None:
+                            aes = AESGCM(remote.encryption)
+                            body = bytearray()
+                            for index, block in enumerate(blocks):
+                                iv = uuid.uuid4().bytes[:12]
+                                aad = nonce.encode() + index.to_bytes(4, "big")
+                                sealed = iv + aes.encrypt(iv, block, aad)
+                                body.extend(len(sealed).to_bytes(4, "big") + sealed)
+                            if corrupt:
+                                body[-1] ^= 1
+                        client = http.client.HTTPConnection("127.0.0.1", server.server_port)
+                        try:
+                            client.request(method, receiver.REMOTE_PATH, body, headers)
+                            reply = client.getresponse()
+                            reply.read()
+                            if reply.status == 204:
+                                self.assertEqual(reply.getheader("X-Enlace-Proof"),
+                                                 remote.signature("response", method, stamp, nonce))
+                            return reply.status
+                        finally:
+                            client.close()
+
+                    nonce = uuid.uuid4().hex
+                    self.assertEqual(request("GET", nonce), 204)
+                    self.assertEqual(request("GET", nonce), 401)
+                    files = json.dumps([{"name": "privado.pdf", "size": 3}, {"name": "informe.txt", "size": 2}]).encode()
+                    self.assertEqual(request("POST", uuid.uuid4().hex, [files, b"abcde"], corrupt=True), 400)
+                    self.assertFalse(list(folder.iterdir()))
+                    self.assertEqual(request("POST", uuid.uuid4().hex, [files, b"ab", b"cde"]), 204)
+                    self.assertEqual([path.read_bytes() for path in published], [b"abc", b"de"])
                 finally:
                     server.shutdown()
                     thread.join()

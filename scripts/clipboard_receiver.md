@@ -1,21 +1,28 @@
-# Portapapeles de archivos
+# Portapapeles de archivos por Internet
 
-El receptor se ejecuta en la cuenta de Windows que controla Enlace. Para instalar la dependencia y arrancarlo por Tailscale, abre PowerShell en la carpeta del proyecto.
+El PC de Windows debe estar encendido con el receptor y su túnel HTTPS activos. El iPad puede estar en cualquier red con Internet.
+
+En Windows, ejecuta el receptor dentro de la cuenta que usa Enlace.
 
 ```powershell
 python -m pip install cryptography
-$direccionEnlace = (tailscale ip -4).Trim()
-python scripts/clipboard_receiver.py --listen $direccionEnlace
+python scripts/clipboard_receiver.py --internet
 ```
 
-En otra consola, genera la invitación. En una red local también puedes usar la IPv4 de Windows al arrancar el receptor y al generar la invitación.
+Publica el receptor usando un túnel de Cloudflare hacia `http://127.0.0.1:47996`. Un dominio propio en un túnel configurado conserva la dirección. Para iniciar un túnel temporal, ejecuta esto en otra consola.
 
 ```powershell
-python scripts/clipboard_receiver.py --invite (tailscale ip -4).Trim()
+cloudflared tunnel --url http://127.0.0.1:47996
 ```
 
-En Enlace, abre los ajustes del PC emparejado, pega la invitación y toca **Vincular portapapeles de archivos**. La invitación da acceso de escritura al portapapeles de Windows. Compártela solo con el dispositivo que quieras vincular.
+Genera la invitación con la URL HTTPS del túnel. La invitación contiene la clave de cifrado y da acceso de escritura al portapapeles de Windows. Compártela únicamente con el iPad que quieras vincular.
 
-En el iPad, copia uno o varios archivos desde Archivos. Abre el Explorador de Windows en Enlace, entra en la carpeta de destino y usa **⌘V**, **Ctrl+V** o **Pegar del iPad**. Si Windows bloquea la recepción en la red, el receptor necesita acceso de entrada TCP al puerto 47996 en la interfaz elegida.
+```powershell
+python scripts/clipboard_receiver.py --internet-invite https://tu-receptor.trycloudflare.com
+```
 
-El receptor admite hasta 32 archivos y 256 MB por pegado. Windows conserva las copias que el Explorador crea en la carpeta de destino. Los archivos intermedios se guardan en `%LOCALAPPDATA%\Enlace\FileClipboard\received` y el receptor elimina los lotes de más de siete días al arrancar.
+En Enlace, abre los ajustes del PC emparejado, pega la invitación y toca **Vincular portapapeles de archivos**. Copia uno o varios archivos desde Archivos en el iPad. Abre en la transmisión la carpeta de destino del Explorador de Windows y usa **⌘V**, **Ctrl+V** o **Pegar del iPad**.
+
+El receptor admite hasta 32 archivos y 90 MB en total por pegado a través del túnel. Enlace cifra los nombres y datos antes de enviarlos. Los archivos intermedios se guardan en `%LOCALAPPDATA%\Enlace\FileClipboard\received` y se eliminan al reiniciar el receptor si tienen más de siete días.
+
+Los túneles temporales cambian de URL al reiniciarse. Si esto sucede, genera una invitación con la nueva URL y vuelve a vincular el iPad.

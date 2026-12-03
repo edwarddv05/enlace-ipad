@@ -17,13 +17,18 @@ import secrets
 import shutil
 import ssl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
+from urllib.parse import urlsplit
 import time
 import uuid
 
 MAX_BYTES = 256 * 1024 * 1024
 MAX_FILES = 32
 PATH = "/clipboard/files"
+REMOTE_PATH = "/clipboard/encrypted"
+REMOTE_BYTES = 90 * 1024 * 1024
+BLOCK = 64 * 1024
+REMOTE_BODY = REMOTE_BYTES + 128 * 1024
 ROOT = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Enlace" / "FileClipboard"
 
 
@@ -121,7 +126,15 @@ def unique_name(name, used):
 def manifest(raw, length):
     if len(raw) > 48000 or not length.isascii() or not length.isdecimal():
         raise ValueError("Cabeceras inválidas.")
-    files = json.loads(base64.b64decode(raw, validate=True))
+    files = base64.b64decode(raw, validate=True)
+    result = parse_manifest(files, MAX_BYTES)
+    if sum(size for _, size in result) != int(length):
+        raise ValueError("El tamaño no coincide.")
+    return result
+
+
+def parse_manifest(data, limit):
+    files = json.loads(data)
     if not isinstance(files, list) or not 1 <= len(files) <= MAX_FILES:
         raise ValueError("Número de archivos inválido.")
     seen = set()
@@ -134,19 +147,85 @@ def manifest(raw, length):
         if type(size) is not int or size < 0:
             raise ValueError("Tamaño inválido.")
         total += size
-        if total > MAX_BYTES:
-            raise OverflowError("La transferencia supera 256 MB.")
+        if total > limit:
+            raise OverflowError("La transferencia supera el límite del receptor.")
         result.append((unique_name(file["name"], seen), size))
-    if total != int(length):
-        raise ValueError("El tamaño no coincide.")
     return result
 
 
+class RemoteAuth:
+    def __init__(self, token):
+        self.key = hmac.digest(token, b"Enlace files v2 auth", "sha256")
+        self.encryption = hmac.digest(token, b"Enlace files v2 encryption", "sha256")
+        self.seen = {}
+        self.lock = Lock()
+
+    def signature(self, direction, method, stamp, nonce):
+        fields = [direction, method, REMOTE_PATH, stamp, nonce]
+        return hmac.digest(self.key, "\n".join(fields).encode("ascii"), "sha256").hex()
+
+    def verify(self, header, method):
+        match = re.fullmatch(r"(\d{10})\.([0-9a-f]{32})\.([0-9a-f]{64})", header, re.ASCII)
+        if not match:
+            return None
+        stamp, nonce, signature = match.groups()
+        now = int(time.time())
+        if abs(now - int(stamp)) > 300 or not hmac.compare_digest(signature, self.signature("request", method, stamp, nonce)):
+            return None
+        with self.lock:
+            self.seen = {n: until for n, until in self.seen.items() if until >= now}
+            if nonce in self.seen:
+                return None
+            self.seen[nonce] = int(stamp) + 300
+        return stamp, nonce
+
+
+class EncryptedBody:
+    def __init__(self, source, length, key, nonce):
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        self.source = source
+        self.remaining = length
+        self.aes = AESGCM(key)
+        self.nonce = nonce.encode("ascii")
+        self.index = 0
+        self.pending = b""
+
+    def take(self, size):
+        if size > self.remaining:
+            raise ValueError("Datos incompletos.")
+        data = self.source.read(size)
+        if len(data) != size:
+            raise ValueError("Datos incompletos.")
+        self.remaining -= size
+        return data
+
+    def record(self):
+        size = int.from_bytes(self.take(4), "big")
+        if not 29 <= size <= BLOCK + 28:
+            raise ValueError("Tamaño de bloque inválido.")
+        data = self.take(size)
+        aad = self.nonce + self.index.to_bytes(4, "big")
+        self.index += 1
+        return self.aes.decrypt(data[:12], data[12:], aad)
+
+    def read(self, size):
+        while len(self.pending) < size:
+            self.pending += self.record()
+        output = self.pending[:size]
+        self.pending = self.pending[size:]
+        return output
+
+    def finish(self):
+        if self.remaining or self.pending:
+            raise ValueError("Datos inesperados al final de la transferencia.")
+
+
 class Receiver(BaseHTTPRequestHandler):
-    def __init__(self, *args, token, destination, publish, **kwargs):
+    def __init__(self, *args, token, destination, publish, remote=None, **kwargs):
         self.token = token
         self.destination = destination
         self.publish = publish
+        self.remote = remote
         super().__init__(*args, **kwargs)
 
     def log_request(self, code="-", size="-"):
@@ -157,44 +236,89 @@ class Receiver(BaseHTTPRequestHandler):
         return hmac.compare_digest(supplied, b"Bearer " + self.token)
 
     def do_GET(self):
+        if self.remote:
+            return self.handle_remote()
         if self.path != PATH:
             return self.send_error(404)
         self.send_response(204 if self.authenticated() else 401)
         self.end_headers()
 
     def do_POST(self):
+        if self.remote:
+            return self.handle_remote()
         if self.path != PATH:
             return self.send_error(404)
         if not self.authenticated():
             return self.send_error(401)
-        if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) > 1:
+        if not self.has_length():
             return self.send_error(400)
         try:
-            files = manifest(self.headers["X-Enlace-Manifest"] or "", self.headers["Content-Length"] or "")
+            files = manifest(self.headers["X-Enlace-Manifest"] or "", self.headers["Content-Length"])
+            self.save_batch(files, self.rfile)
         except OverflowError:
             return self.send_error(413)
         except (UnicodeError, ValueError, TypeError, RecursionError):
             return self.send_error(400)
+        except (OSError, EOFError):
+            return self.send_error(500)
+        self.send_response(204)
+        self.end_headers()
+
+    def has_length(self):
+        length = self.headers.get_all("Content-Length", [])
+        return not self.headers.get("Transfer-Encoding") and len(length) == 1 and re.fullmatch(r"[0-9]{1,10}", length[0])
+
+    def handle_remote(self):
+        from cryptography.exceptions import InvalidTag
+        if self.path != REMOTE_PATH:
+            return self.send_error(404)
+        identity = self.remote.verify(self.headers.get("X-Enlace-Auth", ""), self.command)
+        if not identity:
+            return self.send_error(401)
+        stamp, nonce = identity
+        if self.command == "POST":
+            if not self.has_length():
+                return self.send_error(400)
+            size = int(self.headers["Content-Length"])
+            if size > REMOTE_BODY:
+                return self.send_error(413)
+            try:
+                body = EncryptedBody(self.rfile, size, self.remote.encryption, nonce)
+                files = parse_manifest(body.record(), REMOTE_BYTES)
+                self.save_batch(files, body, body.finish)
+            except OverflowError:
+                return self.send_error(413)
+            except (InvalidTag, ValueError, TypeError, RecursionError):
+                return self.send_error(400)
+            except (OSError, EOFError):
+                return self.send_error(500)
+        self.send_response(204)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Enlace-Proof", self.remote.signature("response", self.command, stamp, nonce))
+        self.end_headers()
+
+    def save_batch(self, files, source, finish=lambda: None):
         batch = self.destination / uuid.uuid4().hex
         batch.mkdir()
         paths = []
+        committed = False
         try:
             for name, size in files:
                 path = batch / name
                 paths.append(path)
                 with path.open("xb") as f:
                     while size:
-                        block = self.rfile.read(min(size, 64 * 1024))
+                        block = source.read(min(size, BLOCK))
                         if not block:
                             raise EOFError()
                         f.write(block)
                         size -= len(block)
+            finish()
             self.publish(paths)
-        except (OSError, EOFError, UnicodeError):
-            shutil.rmtree(batch, ignore_errors=True)
-            return self.send_error(500)
-        self.send_response(204)
-        self.end_headers()
+            committed = True
+        finally:
+            if not committed:
+                shutil.rmtree(batch, ignore_errors=True)
 
 
 class Server(ThreadingHTTPServer):
@@ -207,6 +331,9 @@ class Server(ThreadingHTTPServer):
 
     def get_request(self):
         sock, address = super().get_request()
+        if self.context is None:
+            sock.settimeout(30)
+            return sock, address
         sock.settimeout(3)
         try:
             secured = self.context.wrap_socket(sock, server_side=True)
@@ -266,23 +393,37 @@ def main():
     parser.add_argument("--listen", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=47996)
     parser.add_argument("--invite", metavar="IP", help="Muestra la invitación para esta IP y termina.")
+    parser.add_argument("--internet", action="store_true", help="Sirve el protocolo cifrado solo en loopback para un túnel HTTPS.")
+    parser.add_argument("--internet-invite", metavar="HTTPS", help="Genera la invitación para la URL pública del túnel.")
     args = parser.parse_args()
+    if args.internet and args.listen != "127.0.0.1":
+        parser.error("El receptor para Internet solo escucha en 127.0.0.1.")
     token, cert, key = credentials(ROOT)
+    if args.internet_invite:
+        url = urlsplit(args.internet_invite)
+        if (url.scheme != "https" or not url.hostname or not re.fullmatch(r"[a-zA-Z0-9.-]+", url.hostname)
+                or "." not in url.hostname or url.netloc != url.hostname or url.path not in ("", "/") or url.query or url.fragment):
+            parser.error("Introduce la dirección HTTPS pública del túnel, sin puerto ni ruta.")
+        print(f"https://{url.hostname}/#internet.{token.decode('ascii')}")
+        return
     if args.invite:
         address = ipaddress.IPv4Address(args.invite)
         fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text("ascii"))).hexdigest()
         print(f"https://{address}:{args.port}/#{fingerprint}.{token.decode('ascii')}")
         return
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.load_cert_chain(cert, key)
+    context = None
+    if not args.internet:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(cert, key)
     destination = ROOT / "received"
     destination.mkdir(exist_ok=True)
     old = time.time() - 7 * 86400
     for batch in destination.iterdir():
         if re.fullmatch(r"[0-9a-f]{32}", batch.name) and batch.is_dir() and not batch.is_symlink() and batch.stat().st_mtime < old:
             shutil.rmtree(batch, ignore_errors=True)
-    handler = partial(Receiver, token=token, destination=destination, publish=publish_clipboard)
+    remote = RemoteAuth(token) if args.internet else None
+    handler = partial(Receiver, token=token, destination=destination, publish=publish_clipboard, remote=remote)
     with Server((args.listen, args.port), handler, context) as server:
         print(f"Receptor de Enlace escuchando en {args.listen}:{args.port}", flush=True)
         server.serve_forever()
