@@ -243,7 +243,11 @@ final class Api: NSObject, URLSessionDelegate {
     let selected: [[String: Any]]
     switch transmission {
     case "apollo":
-      selected = hosts.filter { $0["backendType"] as? String == "gamestream" }
+      selected = hosts.filter {
+        // MoonlightWeb uses GameStream when a paired host has no explicit backend.
+        let type = $0["backendType"] as? String ?? ""
+        return type.isEmpty || type == "gamestream"
+      }
       if selected.isEmpty {
         throw EnlaceError(code: "host-unavailable", message: "Apollo no está disponible en este PC.")
       }
