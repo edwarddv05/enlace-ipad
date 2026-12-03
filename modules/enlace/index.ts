@@ -12,6 +12,7 @@ export type StartOptions = {
   host: string;
   hostOs: string;
   appId: number;
+  quitDesktopOnExit: boolean;
   /** 0 = lo que admita la pantalla. */
   fps: number;
   kbps: number;

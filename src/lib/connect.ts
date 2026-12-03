@@ -57,6 +57,7 @@ export async function stream(pc: Pc, app: App): Promise<End> {
     host: app.host,
     hostOs: app.hostOs ?? '',
     appId: app.id,
+    quitDesktopOnExit: /virtual display/i.test(app.name) || app.name.toLowerCase() === 'desktop',
     fps: s.fps,
     kbps: s.mbps * 1000,
     chroma444,

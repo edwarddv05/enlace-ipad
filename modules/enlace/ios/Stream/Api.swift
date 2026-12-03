@@ -272,8 +272,8 @@ final class Api: NSObject, URLSessionDelegate {
     return try await call("/api/hosts/\(Api.escape(host))/start", b)
   }
 
-  func quit(host: String, slot: Int) async throws {
-    var b: [String: Any] = ["client_uniqueid": Identity.clientId, "session_slot": slot]
+  func quit(host: String, slot: Int, quitApp: Bool = false) async throws {
+    var b: [String: Any] = ["client_uniqueid": Identity.clientId, "session_slot": slot, "quit_app": quitApp]
     if let p = try await launchProof(host: host, fields: ["quit", host, String(slot)]) { b["launch_proof"] = p }
     try await call("/api/hosts/\(Api.escape(host))/quit", b)
   }

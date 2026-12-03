@@ -10,6 +10,7 @@ struct StreamConfig {
   var hostOs: String
   var hostId: String
   var appId: Int
+  var quitDesktopOnExit: Bool
   var width: Int
   var height: Int
   var fps: Int
@@ -38,6 +39,7 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   var onOpen: (() -> Void)?
   var onMessage: (([String: Any]) -> Void)?
   var onEnd: ((String, String) -> Void)?
+  private var quitDesktop = false
   private(set) var stats = StreamStats()
   private(set) var open = false
   /// El PC acepta el microfono; si no, por que (mic_why).
@@ -119,7 +121,7 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
         micWhy = r["mic_why"] as? String ?? ""
         if ended {
           // Se cerro mientras el PC abria el escritorio: hay que soltarlo.
-          try? await api.quit(host: config.host, slot: slot)
+          try? await api.quit(host: config.host, slot: slot, quitApp: quitDesktop)
           return
         }
         let mode = r["transport_mode"] as? String ?? r["transport"] as? String ?? ""
@@ -356,6 +358,7 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   /// takeover, revoked, host-ended, lost.
   func finish(_ reason: String, _ message: String = "") {
     guard !ended else { return }
+    quitDesktop = reason == "user" && config.quitDesktopOnExit
     ended = true
     open = false
     timers.forEach { $0.invalidate() }
@@ -364,6 +367,20 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     let api = api, host = config.host, slot = slot
     closePeer()
     video.async { self.decoder.reset() }
+    if started && quitDesktop {
+      onState?("Cerrando el escritorio…")
+      let bg = UIApplication.shared.beginBackgroundTask()
+      Task { @MainActor in
+        defer { UIApplication.shared.endBackgroundTask(bg) }
+        do {
+          try await api.quit(host: host, slot: slot, quitApp: true)
+          onEnd?(reason, message)
+        } catch {
+          onEnd?("error", "El PC no confirmó el cierre del escritorio. \(error.localizedDescription)")
+        }
+      }
+      return
+    }
     // Al irse a segundo plano se deja el escritorio abierto para volver a el.
     if started, reason == "user" || reason == "error" {
       let bg = UIApplication.shared.beginBackgroundTask()
