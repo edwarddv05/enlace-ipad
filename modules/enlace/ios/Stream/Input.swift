@@ -66,12 +66,6 @@ final class Input {
     // iPadOS entrega pulsaciones de Bloq Mayus que nadie hizo: solo cuenta
     // la tecla fisica, por toggleCaps.
     if usage == 0x39 { return }
-    let copyPasteModifier = m.meta != m.ctrl && (!hostUsesCommand || m.meta) && !m.alt && !m.shift
-    if usage == 0x19, copyPasteModifier, onPasteFiles?() == true {
-      swallow.insert(usage)
-      if m.meta { releaseMods() }
-      return
-    }
     if m.meta && !m.ctrl && !m.alt && !m.shift {
       if usage == 0x37 {  // ⌘. = Esc, como en todo iPadOS.
         swallow.insert(usage)
@@ -81,15 +75,15 @@ final class Input {
         swallow.insert(usage)
         return withoutMods { self.chord([0xe0], 0x06) }
       }
-      if usage == 0x19 && clipboard && (!hostUsesCommand || pasteboardIsNew) {
-        swallow.insert(usage)
-        releaseMods()
-        return paste(injectCtrl: true)
+      if usage == 0x19 && !hostUsesCommand {
+        let sendingFiles = onPasteFiles?() == true
+        if sendingFiles || clipboard {
+          swallow.insert(usage)
+          releaseMods()
+          if !sendingFiles { paste() }
+          return
+        }
       }
-    }
-    if usage == 0x19, clipboard, copyPasteModifier, m.ctrl, pasteboardIsNew {
-      swallow.insert(usage)
-      return paste(injectCtrl: false)
     }
     let normalized = text.precomposedStringWithCanonicalMapping
     if let unmodified, let accent = Keys.localAccent(normalized, unmodified: unmodified, mods: m) {
@@ -242,17 +236,17 @@ final class Input {
       onPasteUnavailable?()
       return
     }
-    withoutMods { paste(injectCtrl: true, allowHostPaste: false) }
+    withoutMods { paste(allowHostPaste: false) }
   }
 
-  private func paste(injectCtrl: Bool, allowHostPaste: Bool = true) {
+  private func paste(allowHostPaste: Bool = true) {
     let t = pasteboardIsNew || !allowHostPaste ? UIPasteboard.general.string ?? "" : ""
     guard allowHostPaste || !t.isEmpty else {
       onPasteUnavailable?()
       return
     }
     if !t.isEmpty { pasteSeen = UIPasteboard.general.changeCount }
-    emit(["type": "clipboardpaste", "text": String(t.prefix(100_000)), "injectCtrl": injectCtrl || !mods.ctrl])
+    emit(["type": "clipboardpaste", "text": String(t.prefix(100_000)), "injectCtrl": true])
   }
 
   func hostCopied(_ t: String) {
