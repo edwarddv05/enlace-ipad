@@ -38,6 +38,18 @@ enum Wire {
 
   static func keyId(spki: Data) -> String { base64url(Data(SHA256.hash(data: spki))) }
 
+  static func isTcpCandidate(_ candidate: String) -> Bool {
+    let fields = candidate.split(maxSplits: 3, whereSeparator: { $0.isWhitespace })
+    return fields.count >= 4 && fields[2].lowercased() == "tcp"
+  }
+
+  static func tcpCandidatesOnly(_ sdp: String) -> String {
+    let eol = sdp.contains("\r\n") ? "\r\n" : "\n"
+    return sdp.components(separatedBy: eol).filter {
+      !$0.hasPrefix("a=candidate:") || isTcpCandidate($0)
+    }.joined(separator: eol)
+  }
+
   /// La unica huella sha-256 de un SDP; nil si no hay exactamente una.
   static func fingerprint(_ sdp: String) -> String? {
     var found: String?

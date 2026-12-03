@@ -17,6 +17,7 @@ export type StartOptions = {
   /** 0 = lo que admita la pantalla. */
   fps: number;
   kbps: number;
+  tcpOnly: boolean;
   chroma444: boolean;
   capture: boolean;
   sensitivity: number;

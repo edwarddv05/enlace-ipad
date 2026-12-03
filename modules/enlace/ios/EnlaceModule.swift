@@ -10,6 +10,7 @@ struct StartOptions: Record {
   @Field var quitDesktopOnExit: Bool = false
   @Field var fps: Int = 0
   @Field var kbps: Int = 50000
+  @Field var tcpOnly: Bool = false
   @Field var chroma444: Bool = false
   @Field var capture: Bool = true
   @Field var sensitivity: Double = 1
@@ -61,7 +62,7 @@ public class EnlaceModule: Module {
       let c = StreamConfig(
         host: o.host, hostOs: o.hostOs, hostId: o.hostId, appId: o.appId, quitDesktopOnExit: o.quitDesktopOnExit,
         width: Int(max(n.width, n.height)), height: Int(min(n.width, n.height)), fps: fps,
-        kbps: o.kbps, chroma444: o.chroma444)
+        kbps: o.kbps, chroma444: o.chroma444, tcpOnly: o.tcpOnly)
       let vc = StreamViewController(
         session: StreamSession(api: api, config: c, renderer: renderer), renderer: renderer,
         options: StreamOptions(capture: o.capture, sensitivity: o.sensitivity, naturalScroll: o.naturalScroll, stats: o.stats))

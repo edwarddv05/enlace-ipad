@@ -7,6 +7,7 @@ export type Pc = { id: string; name: string; url: string; hostId: string; apps: 
 export type Settings = {
   fps: number;
   mbps: number;
+  transport: 'auto' | 'tcp';
   color: 'auto' | '444' | '420';
   capture: boolean;
   sensitivity: number;
@@ -19,7 +20,7 @@ const KEY = 'enlace.v1';
 let state: State = {
   ready: false,
   pcs: [],
-  settings: { fps: 0, mbps: 100, color: 'auto', capture: true, sensitivity: 1, naturalScroll: true, stats: false },
+  settings: { fps: 0, mbps: 100, transport: 'tcp', color: 'auto', capture: true, sensitivity: 1, naturalScroll: true, stats: false },
   probe: null,
 };
 const listeners = new Set<() => void>();

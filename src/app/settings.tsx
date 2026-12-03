@@ -34,6 +34,17 @@ export default function SettingsScreen() {
     <>
       <Stack.Screen options={{ headerLeft: closeButton }} />
       <ScrollView style={{ backgroundColor: color.page }} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={s.page}>
+        <Section title="Conexión" footer="El cambio se aplica al abrir la siguiente transmisión.">
+          <Choice
+            title="Transporte"
+            value={v.transport}
+            options={[
+              { label: 'Automático', value: 'auto' },
+              { label: 'TCP', value: 'tcp' },
+            ]}
+            onChange={(transport) => setSettings({ transport })}
+          />
+        </Section>
         <Section title="Video" footer={`Color 4:4:4: texto de color más nítido. ${result}`}>
           <Choice
             title="Bitrate (Mbps)"

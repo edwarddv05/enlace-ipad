@@ -16,6 +16,7 @@ struct StreamConfig {
   var fps: Int
   var kbps: Int
   var chroma444: Bool
+  var tcpOnly: Bool
 }
 
 struct StreamStats {
@@ -54,7 +55,9 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   private var videoCh: RTCDataChannel?
   private var inputCh: RTCDataChannel?
   private var ws: URLSessionWebSocketTask?
-  private var modes = ["webrtc-dc-udp", "webrtc-dc-tcp"]
+  private var modes: [String] {
+    config.tcpOnly ? ["webrtc-dc-tcp"] : ["webrtc-dc-udp", "webrtc-dc-tcp"]
+  }
   private var attempt = 0
   private var slot = -1
   private var started = false
@@ -255,7 +258,8 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     guard let pc else { return }
     let hostId = config.hostId
     func fail(_ e: Error) { DispatchQueue.main.async { [weak self] in self?.retry("Negociacion: \(e.localizedDescription)") } }
-    pc.setRemoteDescription(RTCSessionDescription(type: .offer, sdp: sdp)) { [weak self] e in
+    let remoteSdp = config.tcpOnly ? Wire.tcpCandidatesOnly(sdp) : sdp
+    pc.setRemoteDescription(RTCSessionDescription(type: .offer, sdp: remoteSdp)) { [weak self] e in
       if let e { return fail(e) }
       DispatchQueue.main.async {
         guard let self, pc === self.pc else { return }
@@ -274,11 +278,15 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
               guard let fp = Wire.fingerprint(local),
                 let s = try? Identity.sign(Wire.clientMessage(hostId: hostId, nonceH: nonceH, hostFingerprint: fpH, fingerprint: fp))
               else { return self.finish("identity", EnlaceError.identity.message) }
-              self.signal(["type": "sdp", "sdp": local, "sig": s])
+              let answer = self.config.tcpOnly ? Wire.tcpCandidatesOnly(local) : local
+              self.signal(["type": "sdp", "sdp": answer, "sig": s])
               let at = self.attempt
               DispatchQueue.main.asyncAfter(deadline: .now() + self.iceTimeout) { [weak self] in
                 guard let self, self.attempt == at, !self.iceConnected, !self.open else { return }
-                self.retry("No hubo camino directo hasta el PC (UDP bloqueado en la red).")
+                let message = self.config.tcpOnly
+                  ? "No se pudo conectar por TCP. Puedes volver a Automático en Ajustes."
+                  : "No hubo camino directo hasta el PC."
+                self.retry(message)
               }
             }
           }
@@ -316,9 +324,14 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   }
 
   private func addCandidate(_ c: String, _ mid: String) {
-    guard !c.isEmpty, !c.contains(" typ relay") else { return }
+    guard allowsCandidate(c) else { return }
     let s = c.hasPrefix("a=") ? String(c.dropFirst(2)) : c
     pc?.add(RTCIceCandidate(sdp: s, sdpMLineIndex: 0, sdpMid: mid)) { _ in }
+  }
+
+  private func allowsCandidate(_ candidate: String) -> Bool {
+    !candidate.isEmpty && !candidate.contains(" typ relay") &&
+      (!config.tcpOnly || Wire.isTcpCandidate(candidate))
   }
 
   /// El siguiente transporte, o el final si no queda otro.
@@ -328,7 +341,6 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     closePeer()
     attempt += 1
     guard attempt < modes.count else {
-      modes = []
       return finish("error", why)
     }
     start()
@@ -580,7 +592,7 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   func peerConnection(_ p: RTCPeerConnection, didGenerate c: RTCIceCandidate) {
     let sdp = c.sdp, mid = c.sdpMid ?? "0"
     DispatchQueue.main.async {
-      guard p === self.pc, !sdp.contains(" typ relay") else { return }
+      guard p === self.pc, self.allowsCandidate(sdp) else { return }
       self.signal(["type": "ice", "candidate": sdp, "mid": mid])
     }
   }

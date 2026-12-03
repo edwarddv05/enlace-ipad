@@ -33,6 +33,19 @@ final class CoreTests: XCTestCase {
     XCTAssertNil(Wire.fingerprint("a=fingerprint:sha-256 00:11\r\n"))
   }
 
+  func testTcpCandidatesInTrickleIceAndSdp() {
+    let udp = "candidate:1 1 UDP 123 192.0.2.1 5000 typ host"
+    let tcp = "candidate:2 1 TCP 124 192.0.2.1 5000 typ host tcptype passive"
+    XCTAssertFalse(Wire.isTcpCandidate(udp))
+    XCTAssertTrue(Wire.isTcpCandidate(tcp))
+    XCTAssertFalse(Wire.isTcpCandidate("candidate:2"))
+    for eol in ["\r\n", "\n"] {
+      let offer = ["v=0", "a=\(udp)", "a=\(tcp)", "a=end-of-candidates", ""].joined(separator: eol)
+      let expected = ["v=0", "a=\(tcp)", "a=end-of-candidates", ""].joined(separator: eol)
+      XCTAssertEqual(Wire.tcpCandidatesOnly(offer), expected)
+    }
+  }
+
   func testOpusStereo() {
     let s = "a=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\n"
     XCTAssertTrue(Wire.opusStereo(s).contains("useinbandfec=1;stereo=1;sprop-stereo=1\r\n"))
