@@ -1,0 +1,58 @@
+name: moonlightweb-archivos
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/enlace-portapapeles-20261202-2031]
+    paths:
+      - .github/workflows/moonlightweb-archivos.yml
+      - scripts/moonlightweb-file-clipboard.patch
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: linckosz/moonlight-web
+          ref: 9c9f8f9839a7e866ff913edf607801f6d9c045c6
+          path: moonlight-web
+          submodules: recursive
+      - name: Aplicar portapapeles de archivos
+        working-directory: moonlight-web
+        run: git apply --check ../scripts/moonlightweb-file-clipboard.patch && git apply ../scripts/moonlightweb-file-clipboard.patch
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06
+        with:
+          version: 6.11.2
+          arch: win64_msvc2022_64
+          modules: qtwebsockets
+          aqtsource: git+https://github.com/miurahr/aqtinstall.git@8c3695d4a4e1ceabf6a74dc6c79681656dc6b74b
+          py7zrversion: ==1.1.0
+          extra: --base https://download.qt.io
+      - uses: ./moonlight-web/.github/actions/msvc-env
+        with:
+          arch: x64
+      - name: Compilar MoonlightWeb
+        working-directory: moonlight-web
+        run: |
+          cmake -S backend -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMW_EDITION=prod -DMW_VERSION=0.5.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --parallel 4
+      - name: Preparar distribución
+        working-directory: moonlight-web
+        run: |
+          cmake --install build --prefix dist --component app
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          windeployqt --release dist/MoonlightWeb.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $qt = Split-Path (Split-Path (Get-Command windeployqt).Source)
+          New-Item -ItemType Directory -Force dist/tls | Out-Null
+          Copy-Item (Join-Path $qt 'plugins/tls/qopensslbackend.dll') dist/tls/
+          Copy-Item LICENSE dist/MoonlightWeb-LICENSE.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MoonlightWeb-archivos-Windows
+          path: moonlight-web/dist
+          if-no-files-found: error

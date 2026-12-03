@@ -1,0 +1,259 @@
+diff --git a/backend/src/streaming/DataChannelRelay.cpp b/backend/src/streaming/DataChannelRelay.cpp
+index 426b2ad..e34dd43 100644
+--- a/backend/src/streaming/DataChannelRelay.cpp
++++ b/backend/src/streaming/DataChannelRelay.cpp
+@@ -19,6 +19,20 @@
+ #include "common/PrivilegedPlace.h"
+ #include "AudioPathLog.h"
+ #include "ClipboardBridge.h"
++
++#include <QClipboard>
++#include <QDir>
++#include <QFile>
++#include <QFileInfo>
++#include <QGuiApplication>
++#include <QJsonArray>
++#include <QMimeData>
++#include <QRegularExpression>
++#include <QSet>
++#include <QStandardPaths>
++#include <QTemporaryDir>
++#include <QUrl>
++#include <QtEndian>
+ #include "InputActivity.h"
+ #include "InputMessageCodec.h"
+ #include "PacketMarking.h"
+@@ -470,6 +484,181 @@ static bool patchHevcKeyframe(QByteArray& data)
+ 
+ // ============================================================================
+ 
++class ClipboardFilePaste
++{
++public:
++    static constexpr qint64 MaxBytes = 256 * 1024 * 1024;
++    static constexpr int MaxFiles = 32;
++    static constexpr int Chunk = 24 * 1024;
++
++    QString id;
++    int sequence = 0;
++    int current = 0;
++    qint64 written = 0;
++    struct File {
++        QString path;
++        qint64 size;
++    };
++    QList<File> files;
++    QList<QUrl> urls;
++    std::shared_ptr<QTemporaryDir> directory;
++    QFile output;
++
++    bool prepare(const QJsonArray& entries)
++    {
++        if (entries.isEmpty() || entries.size() > MaxFiles) return false;
++        const QString cache = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
++        if (cache.isEmpty()) return false;
++        QDir root(cache + QStringLiteral("/enlace-clipboard"));
++        if (!QDir().mkpath(root.absolutePath())) return false;
++        const auto expiry = QDateTime::currentDateTime().addDays(-7);
++        for (const QFileInfo& dir : root.entryInfoList({QStringLiteral("files-*")}, QDir::Dirs | QDir::NoSymLinks)) {
++            if (dir.lastModified() < expiry) QDir(dir.absoluteFilePath()).removeRecursively();
++        }
++        directory = std::make_shared<QTemporaryDir>(root.filePath(QStringLiteral("files-XXXXXX")));
++        if (!directory->isValid()) return false;
++        QSet<QString> used;
++        qint64 total = 0;
++        for (const auto& value : entries) {
++            const QJsonObject entry = value.toObject();
++            const qint64 size = entry.value(QStringLiteral("size")).toInteger(-1);
++            QString name = entry.value(QStringLiteral("name")).toString().trimmed().left(120);
++            if (size < 0 || size > MaxBytes - total || name.isEmpty()) return false;
++            total += size;
++            for (QChar& ch : name) {
++                if (ch.unicode() < 32 || QStringLiteral("<>:\"/\\|?*").contains(ch)) ch = QLatin1Char('_');
++            }
++            while (name.endsWith(QLatin1Char('.')) || name.endsWith(QLatin1Char(' '))) name.chop(1);
++            if (name.isEmpty()) name = QStringLiteral("Archivo");
++            const QString device = name.section(QLatin1Char('.'), 0, 0).trimmed();
++            static const QRegularExpression reserved(QStringLiteral("^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])$"),
++                                                     QRegularExpression::CaseInsensitiveOption);
++            if (reserved.match(device).hasMatch()) name.prepend(QLatin1Char('_'));
++            QString unique = name;
++            const int suffixStart = name.lastIndexOf(QLatin1Char('.'));
++            for (int i = 2; used.contains(unique.toCaseFolded()); ++i) {
++                const QString suffix = suffixStart > 0 ? name.mid(suffixStart) : QString();
++                const QString base = suffixStart > 0 ? name.left(suffixStart) : name;
++                unique = QStringLiteral("%1 (%2)%3").arg(base).arg(i).arg(suffix);
++            }
++            used.insert(unique.toCaseFolded());
++            const QString path = QDir(directory->path()).filePath(unique);
++            QFile file(path);
++            if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) return false;
++            files.push_back({path, size});
++            urls.push_back(QUrl::fromLocalFile(path));
++        }
++        skipEmpty();
++        return true;
++    }
++
++    bool append(const QJsonValue& value)
++    {
++        const QString encoded = value.toString();
++        if (encoded.isEmpty() || encoded.size() > 4 * ((Chunk + 2) / 3)) return false;
++        const auto decoded = QByteArray::fromBase64Encoding(encoded.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
++        if (!decoded || decoded.decoded.isEmpty() || decoded.decoded.size() > Chunk) return false;
++        const QByteArray& data = decoded.decoded;
++        for (qsizetype offset = 0; offset < data.size();) {
++            if (current >= files.size()) return false;
++            const File& file = files.at(current);
++            if (!output.isOpen()) {
++                output.setFileName(file.path);
++                if (!output.open(QIODevice::WriteOnly | QIODevice::Append)) return false;
++            }
++            const qint64 count = qMin<qint64>(file.size - written, data.size() - offset);
++            if (output.write(data.constData() + offset, count) != count) return false;
++            offset += count;
++            written += count;
++            if (written == file.size) {
++                if (!output.flush()) return false;
++                output.close();
++                written = 0;
++                ++current;
++                skipEmpty();
++            }
++        }
++        return true;
++    }
++
++    bool complete() const { return current == files.size(); }
++
++private:
++    void skipEmpty()
++    {
++        while (current < files.size() && files.at(current).size == 0) ++current;
++    }
++};
++
++static void sendFilePasteAck(const std::shared_ptr<rtc::DataChannel>& channel, const QString& id, int seq,
++                             const QString& error = {})
++{
++    if (!channel || !channel->isOpen()) return;
++    QJsonObject message{{QStringLiteral("type"), QStringLiteral("fileclipboardack")},
++                        {QStringLiteral("id"), id}, {QStringLiteral("seq"), seq}};
++    if (!error.isEmpty()) message.insert(QStringLiteral("error"), error);
++    try {
++        channel->send(QJsonDocument(message).toJson(QJsonDocument::Compact).toStdString());
++    } catch (const std::exception&) {}
++}
++
++void DataChannelRelay::onClipboardFileMessage(const QJsonObject& msg)
++{
++#ifdef Q_OS_WIN
++    if (!m_ClipboardEnabled || !m_InputPolicy.unrestricted()) return;
++    const QString operation = msg.value(QStringLiteral("op")).toString();
++    const QString id = msg.value(QStringLiteral("id")).toString();
++    const int seq = msg.value(QStringLiteral("seq")).toInt(-1);
++    static const QRegularExpression token(QStringLiteral("^[0-9a-f]{32}$"));
++    if (seq < 0 || !token.match(id).hasMatch()) return;
++    auto fail = [this, &id, seq](const QString& error) {
++        m_ClipboardFiles.reset();
++        sendFilePasteAck(m_InputDc, id, seq, error);
++    };
++    if (operation == QLatin1String("begin") && seq == 0) {
++        m_ClipboardFiles = std::make_unique<ClipboardFilePaste>();
++        m_ClipboardFiles->id = id;
++        if (!m_ClipboardFiles->prepare(msg.value(QStringLiteral("files")).toArray()))
++            return fail(QStringLiteral("Windows could not prepare the files (32 files, 256 MB per paste)."));
++        return sendFilePasteAck(m_InputDc, id, seq);
++    }
++    if (!m_ClipboardFiles || m_ClipboardFiles->id != id) return;
++    if (operation == QLatin1String("cancel")) {
++        m_ClipboardFiles.reset();
++        return;
++    }
++    if (seq != ++m_ClipboardFiles->sequence)
++        return fail(QStringLiteral("The file transfer was interrupted."));
++    if (operation == QLatin1String("chunk")) {
++        if (!m_ClipboardFiles->append(msg.value(QStringLiteral("data"))))
++            return fail(QStringLiteral("Windows could not save the received data."));
++        if (msg.value(QStringLiteral("reply")).toBool()) sendFilePasteAck(m_InputDc, id, seq);
++        return;
++    }
++    if (operation != QLatin1String("finish") || !m_ClipboardFiles->complete())
++        return fail(QStringLiteral("The file transfer is incomplete."));
++
++    const auto directory = m_ClipboardFiles->directory;
++    const auto urls = m_ClipboardFiles->urls;
++    m_ClipboardFiles.reset();
++    const std::weak_ptr<rtc::DataChannel> channel = m_InputDc;
++    QMetaObject::invokeMethod(ClipboardBridge::instance(), [directory, urls, channel, id, seq]() {
++        const auto dc = channel.lock();
++        if (!dc || !dc->isOpen()) return;
++        auto* mime = new QMimeData;
++        mime->setUrls(urls);
++        quint32 copy = qToLittleEndian<quint32>(1);
++        mime->setData(QStringLiteral("application/x-qt-windows-mime;value=\"Preferred DropEffect\""),
++                      QByteArray(reinterpret_cast<const char*>(&copy), sizeof(copy)));
++        QGuiApplication::clipboard()->setMimeData(mime);
++        directory->setAutoRemove(false);
++        sendFilePasteAck(dc, id, seq);
++    }, Qt::QueuedConnection);
++#else
++    Q_UNUSED(msg);
++#endif
++}
++
+ DataChannelRelay::DataChannelRelay(IMediaEngine* engine, QObject* parent)
+     : RelayBase(parent)
+     , m_Shim(engine)
+@@ -1401,7 +1590,11 @@ void DataChannelRelay::createDataChannels()
+             if (m_ClipboardEnabled) {
+                 // Advertise clipboard sync, then push the current host
+                 // clipboard once so copy-before-connect pastes locally.
++#ifdef Q_OS_WIN
++                static const char kCaps[] = "{\"type\":\"clipboardcaps\",\"available\":true,\"files\":true}";
++#else
+                 static const char kCaps[] = "{\"type\":\"clipboardcaps\",\"available\":true}";
++#endif
+                 try {
+                     m_InputDc->send(std::string(kCaps));
+                 } catch (const std::exception&) {}
+@@ -1949,6 +2142,10 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
+     if (!InputMsg::allowed(type, m_InputPolicy)) return;
+     // Somebody using the stream, for a booth's idle take-over (InputActivity).
+     InputActivity::noteIfActivity(type);
++    if (type == QLatin1String("fileclipboard")) {
++        onClipboardFileMessage(msg);
++        return;
++    }
+ 
+     // A message the client stamped (the click → flag probe, the uplink bench)
+     // is answered once handled, whatever its type: when it arrived, and, by the
+diff --git a/backend/src/streaming/DataChannelRelay.h b/backend/src/streaming/DataChannelRelay.h
+index ebd81e0..3bf19bd 100644
+--- a/backend/src/streaming/DataChannelRelay.h
++++ b/backend/src/streaming/DataChannelRelay.h
+@@ -88,6 +88,8 @@ class SctpFlood;
+ //   relay-side state that path reads (the input policy, the DC pointer) is
+ //   guarded by m_InputMutex, which stop() also takes once to let a message
+ //   in flight finish before the engine goes away.
++class ClipboardFilePaste;
++
+ class DataChannelRelay : public RelayBase
+ {
+     Q_OBJECT
+@@ -243,6 +245,7 @@ private:
+     // @p recvUs: the host's steady clock (µs) when the message came off the
+     // channel; 0 for "now". Echoed to the client for a stamped message.
+     void onInputMessage(const std::string& message, int64_t recvUs = 0);
++    void onClipboardFileMessage(const QJsonObject& msg);
+     // The reply to an input message that carried a `stamp` (T7 of the radios
+     // plan): when it arrived and when its handling ended, on the host's
+     // steady clock, so the client can split a click into its way up and the rest.
+@@ -572,6 +575,7 @@ private:
+     // machine). Written once on the main thread before the relay moves to its
+     // dedicated thread, read from relay/libdatachannel threads afterwards.
+     bool m_ClipboardEnabled = false;
++    std::unique_ptr<ClipboardFilePaste> m_ClipboardFiles;
+     /// See setRideOutLoss. Written once before the thread move, read on the
+     /// relay thread afterwards.
+     bool m_RideOutLoss = false;
