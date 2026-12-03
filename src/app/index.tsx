@@ -3,19 +3,40 @@ import { SymbolView } from 'expo-symbols';
 import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, AppState, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
-import type { App } from '../../modules/enlace';
+import Enlace, { type App, type Transmission } from '../../modules/enlace';
 import { errorText, stream } from '../lib/connect';
-import { type Pc, useStore } from '../lib/store';
-import { color, HeaderButton, Row, Section } from '../lib/ui';
+import { type Pc, savePc, useStore } from '../lib/store';
+import { Choice, color, HeaderButton, Row, Section } from '../lib/ui';
 
 const edit = (id?: string, pin?: boolean) =>
   router.push({ pathname: '/pc', params: { ...(id ? { id } : {}), ...(pin ? { pin: '1' } : {}) } });
+
+const transmissions: { label: string; value: Transmission }[] = [
+  { label: 'Automática', value: 'auto' },
+  { label: 'Apollo', value: 'apollo' },
+  { label: 'MoonlightWeb', value: 'moonlightweb' },
+];
 
 export default function Home() {
   const { ready, pcs } = useStore();
   const [busy, setBusy] = useState<string | null>(null);
   const running = useRef(false);
   const resume = useRef<{ pc: Pc; app: App } | null>(null);
+
+  const changeTransmission = async (pc: Pc, transmission: Transmission) => {
+    if (running.current || transmission === (pc.transmission ?? 'auto')) return;
+    running.current = true;
+    setBusy(`${pc.id}/transmission`);
+    try {
+      const apps = await Enlace.apps(pc.url, transmission);
+      savePc({ ...pc, apps, transmission });
+    } catch (e) {
+      Alert.alert(pc.name, errorText(e));
+    } finally {
+      running.current = false;
+      setBusy(null);
+    }
+  };
 
   const open = async (pc: Pc, app: App) => {
     if (running.current) return;
@@ -78,6 +99,13 @@ export default function Home() {
         ) : null}
         {pcs.map((pc) => (
           <Section key={pc.id} title={pc.name} footer={pc.url.replace(/^https:\/\//, '')}>
+            <Choice
+              title={busy === `${pc.id}/transmission` ? 'Cargando aplicaciones…' : 'Transmisión'}
+              value={pc.transmission ?? 'auto'}
+              options={transmissions}
+              disabled={busy !== null}
+              onChange={(transmission) => changeTransmission(pc, transmission)}
+            />
             {pc.apps.map((a) => {
               const key = `${pc.id}/${a.host}/${a.id}`;
               return (

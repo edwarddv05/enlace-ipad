@@ -60,8 +60,9 @@ export default function PcForm() {
     try {
       const device = Platform.OS === 'ios' && Platform.isPad ? 'iPad (Enlace)' : 'iPhone (Enlace)';
       const hostId = await withCertificate(address, () => Enlace.pair(address, pin.trim(), device));
-      const apps = await Enlace.apps(address);
-      savePc({ id: pc?.id ?? String(Date.now()), name: title, url: address, hostId, apps });
+      const transmission = pc?.transmission ?? 'auto';
+      const apps = await Enlace.apps(address, transmission);
+      savePc({ id: pc?.id ?? String(Date.now()), name: title, url: address, hostId, apps, transmission });
       router.back();
     } catch (e) {
       setError(errorText(e));
@@ -75,7 +76,7 @@ export default function PcForm() {
     setBusy(true);
     setError('');
     try {
-      savePc({ ...pc, apps: await Enlace.apps(pc.url) });
+      savePc({ ...pc, apps: await Enlace.apps(pc.url, pc.transmission ?? 'auto') });
       router.back();
     } catch (e) {
       setError(errorText(e));

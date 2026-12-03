@@ -27,8 +27,8 @@ public class EnlaceModule: Module {
       self.run(promise) { try await Api.of(url).pair(pin: pin, name: name) }
     }
 
-    AsyncFunction("apps") { (url: String, promise: Promise) in
-      self.run(promise) { try await Api.of(url).apps() }
+    AsyncFunction("apps") { (url: String, transmission: String, promise: Promise) in
+      self.run(promise) { try await Api.of(url).apps(transmission: transmission) }
     }
 
     AsyncFunction("trust") { (url: String, fingerprint: String) in

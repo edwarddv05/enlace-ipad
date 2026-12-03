@@ -80,6 +80,7 @@ export function Choice<T extends string | number>(props: {
   title: string;
   value: T;
   options: { label: string; value: T }[];
+  disabled?: boolean;
   onChange: (v: T) => void;
 }) {
   return (
@@ -92,7 +93,8 @@ export function Choice<T extends string | number>(props: {
             <Pressable
               key={o.label}
               accessibilityRole="radio"
-              accessibilityState={{ selected: on }}
+              accessibilityState={{ selected: on, disabled: props.disabled }}
+              disabled={props.disabled}
               onPress={() => props.onChange(o.value)}
               style={[s.segment, on && { backgroundColor: color.tint }]}>
               <Text style={[s.segmentText, on && s.segmentOn]}>{o.label}</Text>

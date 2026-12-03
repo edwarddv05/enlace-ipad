@@ -1,9 +1,9 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useSyncExternalStore } from 'react';
 
-import type { App, Probe } from '../../modules/enlace';
+import type { App, Probe, Transmission } from '../../modules/enlace';
 
-export type Pc = { id: string; name: string; url: string; hostId: string; apps: App[] };
+export type Pc = { id: string; name: string; url: string; hostId: string; apps: App[]; transmission?: Transmission };
 export type Settings = {
   fps: number;
   mbps: number;

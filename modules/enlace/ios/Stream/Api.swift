@@ -236,13 +236,28 @@ final class Api: NSObject, URLSessionDelegate {
   }
 
   /// Los PC y sus aplicaciones, en una sola lista.
-  func apps() async throws -> [[String: Any]] {
+  func apps(transmission: String) async throws -> [[String: Any]] {
     let h = try await call("/api/hosts")
     let hosts = (h["hosts"] ?? h["list"]) as? [[String: Any]] ?? []
-    var out: [[String: Any]] = []
-    // Primero el host nativo; a los demas solo se les pregunta si no esta.
     let native = hosts.filter { $0["backendType"] as? String == "native" }
-    for x in native.isEmpty ? hosts : native {
+    let selected: [[String: Any]]
+    switch transmission {
+    case "apollo":
+      selected = hosts.filter { $0["backendType"] as? String == "gamestream" }
+      if selected.isEmpty {
+        throw EnlaceError(code: "host-unavailable", message: "Apollo no está disponible en este PC.")
+      }
+    case "moonlightweb":
+      selected = native
+      if selected.isEmpty {
+        throw EnlaceError(code: "host-unavailable", message: "El host nativo de MoonlightWeb no está disponible en este PC.")
+      }
+    default:
+      selected = native.isEmpty ? hosts : native
+    }
+
+    var out: [[String: Any]] = []
+    for x in selected {
       guard let uuid = (x["uuid"] ?? x["id"]) as? String else { continue }
       let r = try await call("/api/hosts/\(Api.escape(uuid))/apps")
       for a in (r["apps"] ?? r["list"]) as? [[String: Any]] ?? [] {
