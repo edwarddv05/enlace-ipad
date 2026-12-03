@@ -52,7 +52,6 @@ export async function stream(pc: Pc, app: App): Promise<End> {
     chroma444 = p.ok && p.hardware;
   }
   return Enlace.start({
-    pcId: pc.id,
     url: pc.url,
     hostId: pc.hostId,
     host: app.host,

@@ -2,7 +2,6 @@ import ExpoModulesCore
 import UIKit
 
 struct StartOptions: Record {
-  @Field var pcId: String = ""
   @Field var url: String = ""
   @Field var hostId: String = ""
   @Field var host: String = ""
@@ -40,19 +39,6 @@ public class EnlaceModule: Module {
       try? Api.of(url).clearCookies()
     }
 
-    AsyncFunction("configureFileClipboard") { (pcId: String, invitation: String, promise: Promise) in
-      Task {
-        do {
-          try await FileClipboard.configure(pc: pcId, invite: invitation)
-          promise.resolve(nil)
-        } catch {
-          promise.reject("files", error.localizedDescription)
-        }
-      }
-    }
-
-    AsyncFunction("forgetFileClipboard") { (pcId: String) in FileClipboard.forget(pc: pcId) }
-
     AsyncFunction("probe444") { (promise: Promise) in
       DispatchQueue.global(qos: .userInitiated).async {
         let r = Probe444.run()
@@ -75,8 +61,7 @@ public class EnlaceModule: Module {
         kbps: o.kbps, chroma444: o.chroma444)
       let vc = StreamViewController(
         session: StreamSession(api: api, config: c, renderer: renderer), renderer: renderer,
-        options: StreamOptions(capture: o.capture, sensitivity: o.sensitivity, naturalScroll: o.naturalScroll, stats: o.stats),
-        fileClipboard: FileClipboard.forPc(o.pcId))
+        options: StreamOptions(capture: o.capture, sensitivity: o.sensitivity, naturalScroll: o.naturalScroll, stats: o.stats))
       vc.onClose = { [weak self] reason, message in
         self?.current = nil
         promise.resolve(["reason": reason, "message": message])

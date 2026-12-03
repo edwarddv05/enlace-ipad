@@ -377,8 +377,12 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   // MARK: - Entrada
 
   func send(_ o: [String: Any]) {
-    guard let c = inputCh, c.readyState == .open, let d = try? JSONSerialization.data(withJSONObject: o) else { return }
-    c.sendData(RTCDataBuffer(data: d, isBinary: false))
+    _ = sendFileClipboard(o)
+  }
+
+  func sendFileClipboard(_ o: [String: Any]) -> Bool {
+    guard let c = inputCh, c.readyState == .open, let d = try? JSONSerialization.data(withJSONObject: o) else { return false }
+    return c.sendData(RTCDataBuffer(data: d, isBinary: false))
   }
 
   // MARK: - Video
@@ -537,7 +541,11 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       let d = b.data
       video.async { self.chunk(d) }
     } else if let o = try? JSONSerialization.jsonObject(with: b.data) as? [String: Any] {
-      DispatchQueue.main.async { self.hostSaid(o) }
+      DispatchQueue.main.async {
+        guard c === self.inputCh || c === self.videoCh else { return }
+        if (o["type"] as? String) == "fileclipboardack", c !== self.inputCh { return }
+        self.hostSaid(o)
+      }
     }
   }
 

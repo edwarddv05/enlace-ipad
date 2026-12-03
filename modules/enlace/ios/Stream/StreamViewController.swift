@@ -16,7 +16,8 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private let session: StreamSession
   private let renderer: Renderer
   private let input = Input()
-  private let fileClipboard: FileClipboard?
+  private let fileClipboard = FileClipboard()
+  private var fileClipboardAvailable = false
   private var fileTransfer: Task<Void, Never>?
   private var options: StreamOptions
   private let stage = KeyStage()
@@ -44,11 +45,10 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private var uikitDown = Set<Int>()
   private var indirectButtons = 0
 
-  init(session: StreamSession, renderer: Renderer, options: StreamOptions, fileClipboard: FileClipboard? = nil) {
+  init(session: StreamSession, renderer: Renderer, options: StreamOptions) {
     self.session = session
     self.renderer = renderer
     self.options = options
-    self.fileClipboard = fileClipboard
     capture = options.capture
     super.init(nibName: nil, bundle: nil)
     modalPresentationStyle = .fullScreen
@@ -112,7 +112,6 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     hud.floatingAvailable = pip.supported
     hud.isHidden = true
     hud.capture = capture
-    hud.pasteAvailable = fileClipboard != nil
     hud.onAction = { [weak self] in self?.act($0) }
     status.onCancel = { [weak self] in self?.session.finish("user") }
     renderer.onSize = { [weak self] s in
@@ -218,7 +217,9 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     switch m["type"] as? String {
     case "clipboardcaps":
       input.clipboard = m["available"] as? Bool ?? false
-      hud.pasteAvailable = input.clipboard || fileClipboard != nil
+      fileClipboardAvailable = input.clipboard && (m["files"] as? Bool ?? false)
+      hud.pasteAvailable = input.clipboard
+    case "fileclipboardack": fileClipboard.acknowledge(m)
     case "clipboard": input.hostCopied(m["text"] as? String ?? "")
     default: break
     }
@@ -230,6 +231,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     pip.stop()
     backgroundExit?.cancel()
     fileTransfer?.cancel()
+    fileClipboard.cancel()
     input.end()
     link?.invalidate()
     link = nil
@@ -294,15 +296,16 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     }
     let providers = FileClipboard.fileProviders(in: .general)
     guard !providers.isEmpty else { return false }
-    guard let fileClipboard else {
-      say("Vincula el receptor de archivos en los ajustes de este PC.")
+    guard fileClipboardAvailable else {
+      say("El MoonlightWeb de este PC aún no admite pegar archivos.")
       return true
     }
     say("Enviando archivos al PC…")
-    fileTransfer = Task { [weak self] in
+    let clipboard = fileClipboard
+    fileTransfer = Task { [weak self, weak session = self.session] in
       defer { self?.fileTransfer = nil }
       do {
-        let count = try await fileClipboard.send(providers)
+        let count = try await clipboard.send(providers) { session?.sendFileClipboard($0) ?? false }
         guard !Task.isCancelled, let self, self.session.open, !self.closed else { return }
         if UIApplication.shared.applicationState == .active {
           self.input.pasteFilesOnHost()

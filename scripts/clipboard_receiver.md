@@ -1,28 +1,9 @@
-# Portapapeles de archivos por Internet
+# Pegar archivos del iPad en el PC
 
-El PC de Windows debe estar encendido con el receptor y su túnel HTTPS activos. El iPad puede estar en cualquier red con Internet.
+Esta función utiliza el canal WebRTC de la transmisión de Enlace. MoonlightWeb solo la anuncia a las sesiones con permiso para usar el portapapeles de este PC. El PIN y la dirección de la sesión son los de MoonlightWeb.
 
-En Windows, ejecuta el receptor dentro de la cuenta que usa Enlace.
+Se necesita Enlace con la función y MoonlightWeb 0.5.0 con el parche `moonlightweb-file-clipboard.patch`. El flujo de trabajo `moonlightweb-archivos.yml` compila la versión para Windows x64 a partir del código fuente de [MoonlightWeb 0.5.0](https://github.com/linckosz/moonlight-web/tree/v0.5.0).
 
-```powershell
-python -m pip install cryptography
-python scripts/clipboard_receiver.py --internet
-```
+Desde Archivos en el iPad, copia los archivos. En Enlace, abre la carpeta de destino del Explorador de Windows y pulsa **⌘V**, **Ctrl+V** o **Pegar del iPad**. Se pueden enviar hasta 32 archivos y 256 MB por pegado. MoonlightWeb guarda una copia temporal y Enlace emite Ctrl+V después de que Windows confirme que está lista.
 
-Publica el receptor usando un túnel de Cloudflare hacia `http://127.0.0.1:47996`. Un dominio propio en un túnel configurado conserva la dirección. Para iniciar un túnel temporal, ejecuta esto en otra consola.
-
-```powershell
-cloudflared tunnel --url http://127.0.0.1:47996
-```
-
-Genera la invitación con la URL HTTPS del túnel. La invitación contiene la clave de cifrado y da acceso de escritura al portapapeles de Windows. Compártela únicamente con el iPad que quieras vincular.
-
-```powershell
-python scripts/clipboard_receiver.py --internet-invite https://tu-receptor.trycloudflare.com
-```
-
-En Enlace, abre los ajustes del PC emparejado, pega la invitación y toca **Vincular portapapeles de archivos**. Copia uno o varios archivos desde Archivos en el iPad. Abre en la transmisión la carpeta de destino del Explorador de Windows y usa **⌘V**, **Ctrl+V** o **Pegar del iPad**.
-
-El receptor admite hasta 32 archivos y 90 MB en total por pegado a través del túnel. Enlace cifra los nombres y datos antes de enviarlos. Los archivos intermedios se guardan en `%LOCALAPPDATA%\Enlace\FileClipboard\received` y se eliminan al reiniciar el receptor si tienen más de siete días.
-
-Los túneles temporales cambian de URL al reiniciarse. Si esto sucede, genera una invitación con la nueva URL y vuelve a vincular el iPad.
+Los archivos temporales de más de siete días se eliminan al preparar un nuevo envío. El Explorador conserva las copias pegadas en la carpeta de destino.
