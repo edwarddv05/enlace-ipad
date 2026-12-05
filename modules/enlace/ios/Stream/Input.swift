@@ -20,6 +20,8 @@ final class Input {
   private var swallow = Set<Int>()
   private var pasteSeen: Int?
   private var pendingAccent: String?
+  /// La tecla que dejo el acento en espera, tal cual (' o " en la internacional).
+  private var pendingAccentKey: String?
   /// Bloq Mayus segun la tecla fisica (GameController), no segun iPadOS.
   private(set) var caps = false
   private var dx = 0.0, dy = 0.0, wx = 0.0, wy = 0.0
@@ -111,6 +113,7 @@ final class Input {
     if let unmodified, let accent = Keys.localAccent(normalized, unmodified: unmodified, mods: m) {
       noteBracket(usage, "\(via) car=\(Self.hex(normalized)) sin=\(Self.hex(unmodified)) -> acento en espera \(Self.hex(accent))")
       pendingAccent = accent
+      pendingAccentKey = unmodified
       swallow.insert(usage)
       stopRepeat()
       return
@@ -118,7 +121,9 @@ final class Input {
     if !Keys.isModifier(usage), let accent = pendingAccent {
       pendingAccent = nil
       if !m.ctrl, !m.meta, !m.alt, let base = unmodified ?? k.us?[m.shift ? 1 : 0],
-        let composed = Keys.completeAccent(accent, text: normalized, base: base, upper: m.shift != caps) {
+        let composed = Keys.completeAccent(
+          accent, text: normalized, base: base, upper: m.shift != caps,
+          spacing: ["'", "\""].contains(pendingAccentKey ?? "") ? pendingAccentKey : nil) {
         noteBracket(usage, "\(via) car=\(Self.hex(normalized)) tras acento \(Self.hex(accent)) -> texto \(Self.hex(composed))")
         swallow.insert(usage)
         stopRepeat()

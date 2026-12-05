@@ -110,16 +110,28 @@ enum Keys {
     }
   }
 
-  static func completeAccent(_ accent: String, text: String, base: String, upper: Bool) -> String? {
+  /// `spacing`: lo que la tecla del acento escribe sola, si no es el acento.
+  /// En la distribucion internacional el apostrofo y las comillas esperan una
+  /// vocal, pero solos o ante algo que no se acentua escriben ' y ", no ´ y ¨:
+  /// ' y luego [ es '[ en Windows, y aqui salia ´[.
+  static func completeAccent(_ accent: String, text: String, base: String, upper: Bool, spacing: String? = nil) -> String? {
     let raw = text.precomposedStringWithCanonicalMapping
+    let alone = spacing ?? accent
     guard base.count == 1, base.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value < 0xf700 }) else { return nil }
     if !raw.isEmpty && raw.lowercased() != base.lowercased() { return cased(raw, upper: upper) }
-    if base == " " { return accent }
+    if base == " " { return alone }
     let marks = ["´": "\u{301}", "`": "\u{300}", "¨": "\u{308}", "^": "\u{302}", "ˆ": "\u{302}", "~": "\u{303}", "˜": "\u{303}"]
-    guard let mark = marks[accent] else { return accent + raw }
+    guard let mark = marks[accent] else { return alone + raw }
     let unaccented = cased(raw.isEmpty ? base : raw, upper: upper)
+    if spacing != nil {
+      // La internacional de Windows solo acentua vocales (y la y), y ' con c
+      // es ç; con cualquier otra letra escribe el signo y la letra.
+      let lower = unaccented.lowercased()
+      if spacing == "'" && lower == "c" { return upper ? "Ç" : "ç" }
+      guard "aeiouy".contains(lower), lower.count == 1 else { return alone + unaccented }
+    }
     let composed = (unaccented + mark).precomposedStringWithCanonicalMapping
-    return composed.unicodeScalars.count == 1 ? composed : accent + unaccented
+    return composed.unicodeScalars.count == 1 ? composed : alone + unaccented
   }
 
   /// Que caracter acompana a una tecla, o ninguno si cuenta su posicion.

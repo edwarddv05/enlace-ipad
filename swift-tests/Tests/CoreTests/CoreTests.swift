@@ -179,6 +179,12 @@ final class CoreTests: XCTestCase {
     XCTAssertEqual(Keys.completeAccent("´", text: " ", base: " ", upper: false), "´")
     XCTAssertEqual(Keys.completeAccent("´", text: "z", base: "z", upper: false), "ź")
     XCTAssertEqual(Keys.completeAccent("´", text: "1", base: "1", upper: false), "´1")
+    // Internacional: el apostrofo solo, o ante un signo, es apostrofo.
+    XCTAssertEqual(Keys.completeAccent("´", text: "[", base: "[", upper: false, spacing: "'"), "'[")
+    XCTAssertEqual(Keys.completeAccent("´", text: " ", base: " ", upper: false, spacing: "'"), "'")
+    XCTAssertEqual(Keys.completeAccent("¨", text: "u", base: "u", upper: false, spacing: "\""), "ü")
+    XCTAssertEqual(Keys.completeAccent("´", text: "c", base: "c", upper: true, spacing: "'"), "Ç")
+    XCTAssertEqual(Keys.completeAccent("´", text: "z", base: "z", upper: false, spacing: "'"), "'z")
   }
 
   func testKeys() throws {
