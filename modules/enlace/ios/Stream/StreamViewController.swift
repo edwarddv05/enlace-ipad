@@ -45,6 +45,9 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private var panWorks = false
   private var pendingUp = Set<Int>()
   private var pinchZoom = PinchZoom()
+  private var pinchStart: CFTimeInterval = 0
+  /// Un resumen por pellizco; se manda al PC una vez, al cerrar.
+  private var pinchLog: [String] = []
   private var pendingDown: [Int: DispatchWorkItem] = [:]
   private var uikitDown = Set<Int>()
   private var indirectButtons = 0
@@ -250,6 +253,14 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private func close(_ reason: String, _ message: String) {
     guard !closed else { return }
     closed = true
+    // Los diagnosticos de la sesion, en una sola peticion.
+    var lines: [String] = []
+    if !pinchLog.isEmpty { lines.append("[Enlace] pellizcos: " + pinchLog.joined(separator: " | ")) }
+    if !input.bracketLog.isEmpty { lines.append("[Enlace] corchetes: " + input.bracketLog.joined(separator: " | ")) }
+    if !lines.isEmpty {
+      let api = session.api
+      Task { await api.log(lines) }
+    }
     pip.reset()
     if camera.running {
       camera.stop()
@@ -434,6 +445,9 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private func keyDown(_ u: Int, _ text: String, unmodified: String? = nil) {
     pendingDown.removeValue(forKey: u)?.cancel()
     pendingUp.remove(u)
+    if session.open, unmodified != nil, input.isHeld(u) {
+      input.noteBracket(u, "uikit llego tarde (ya enviada por la red) car=\(Input.hex(text))")
+    }
     guard session.open, !shortcutsDown.contains(u), !input.isHeld(u) else { return }
     if shortcut(u) {
       shortcutsDown.insert(u)
@@ -665,12 +679,22 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     guard session.open else { return }
     switch g.state {
     case .began, .changed:
-      if g.state == .began { pinchZoom = PinchZoom() }
+      if g.state == .began {
+        pinchZoom = PinchZoom()
+        pinchStart = CACurrentMediaTime()
+      }
       glide = .zero
-      let steps = pinchZoom.update(scale: Double(g.scale))
+      let steps = pinchZoom.update(scale: Double(g.scale), now: CACurrentMediaTime())
       g.scale = 1
       if steps != 0 { input.zoom(steps) }
     default:
+      input.zoomEnd()
+      // Para ajustar la sensibilidad con datos: escala alcanzada y pasos, sin
+      // una peticion por gesto (van juntos al cerrar).
+      if pinchLog.count < 30 {
+        pinchLog.append(
+          String(format: "x%.2f %ld pasos %.1fs", exp(pinchZoom.peak), pinchZoom.steps, CACurrentMediaTime() - pinchStart))
+      }
       pinchZoom = PinchZoom()
     }
   }

@@ -61,25 +61,37 @@ final class CoreTests: XCTestCase {
     XCTAssertTrue(Wire.opusStereo("a=rtpmap:96 opus/48000/2\r\n").contains("a=fmtp:96 stereo=1"))
   }
 
-  func testPinchZoomAccumulatesSmallMovements() {
+  func testPinchZoomIgnoresSmallMovementsThenSteps() {
     var zoom = PinchZoom()
-    XCTAssertEqual(zoom.update(scale: 1.1), 0)
-    XCTAssertEqual(zoom.update(scale: 1.1), 0)
-    XCTAssertEqual(zoom.update(scale: 1.1), 1)
-    XCTAssertEqual(zoom.update(scale: 1), 0)
+    // Dentro de la zona muerta (15 %): nada.
+    XCTAssertEqual(zoom.update(scale: 1.05, now: 0), 0)
+    XCTAssertEqual(zoom.update(scale: 1.05, now: 0.02), 0)
+    // Al salir de ella, el primer paso.
+    XCTAssertEqual(zoom.update(scale: 1.05, now: 0.04), 1)
+    // El siguiente pide un 35 % mas desde ahi.
+    XCTAssertEqual(zoom.update(scale: 1.2, now: 0.2), 0)
+    XCTAssertEqual(zoom.update(scale: 1.15, now: 0.3), 1)
+    XCTAssertEqual(zoom.steps, 2)
     zoom = PinchZoom()
-    XCTAssertEqual(zoom.update(scale: 1 / 1.1), 0)
-    XCTAssertEqual(zoom.update(scale: 1 / 1.2), -1)
+    XCTAssertEqual(zoom.update(scale: 1 / 1.1, now: 0), 0)
+    XCTAssertEqual(zoom.update(scale: 1 / 1.1, now: 0.02), -1)
   }
 
-  func testPinchZoomDoesNotQueueLargeJumps() {
+  func testPinchZoomDoesNotQueueOrRushSteps() {
     var zoom = PinchZoom()
-    XCTAssertEqual(zoom.update(scale: 8), 1)
-    XCTAssertEqual(zoom.update(scale: 1), 0)
-    XCTAssertEqual(zoom.update(scale: .nan), 0)
-    XCTAssertEqual(zoom.update(scale: 0), 0)
-    XCTAssertEqual(zoom.update(scale: 0.06), -1)
-    XCTAssertEqual(zoom.update(scale: 1), 0)
+    XCTAssertEqual(zoom.update(scale: 8, now: 0), 1)
+    // Lo que sobro no queda en cola.
+    XCTAssertEqual(zoom.update(scale: 1, now: 0.5), 0)
+    XCTAssertEqual(zoom.update(scale: .nan, now: 0.5), 0)
+    XCTAssertEqual(zoom.update(scale: 0, now: 0.5), 0)
+    // Un paso de vuelta, pero no antes de 100 ms del anterior.
+    zoom = PinchZoom()
+    XCTAssertEqual(zoom.update(scale: 1.2, now: 0), 1)
+    XCTAssertEqual(zoom.update(scale: 1.5, now: 0.05), 0)
+    XCTAssertEqual(zoom.update(scale: 1, now: 0.11), 1)
+    // Cambiar de sentido pide un paso entero desde el ultimo.
+    XCTAssertEqual(zoom.update(scale: 1 / 1.2, now: 0.3), 0)
+    XCTAssertEqual(zoom.update(scale: 1 / 1.2, now: 0.4), -1)
   }
 
   private func chunk(_ id: UInt32, _ i: UInt16, _ n: UInt16, _ body: [UInt8], flags: UInt8 = 0) -> Data {

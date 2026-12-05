@@ -12,6 +12,52 @@ index 2fa6b3b..21f387e 100644
                                                   # mmdevapi: ActivateAudioInterfaceAsync, the
                                                   # focused-app loopback (AppAudioCapture).
                                                   mmdevapi)
+diff --git a/backend/native-host/src/audio/windows/WasapiLoopback.cpp b/backend/native-host/src/audio/windows/WasapiLoopback.cpp
+index 4fa83b5..588bd9a 100644
+--- a/backend/native-host/src/audio/windows/WasapiLoopback.cpp
++++ b/backend/native-host/src/audio/windows/WasapiLoopback.cpp
+@@ -334,8 +334,21 @@ void WasapiLoopback::runLoop()
+     // Four 5 ms frames of slack, 20 ms; longer frames (`audioframe=`) keep the
+     // 20 ms, never fewer than two frames. The tick above stays at 5 ms either
+     // way: it is how often the endpoint is drained, not the frame.
+-    AudioPacer pacer(std::max(2, 20 / frameMs), m_FrameSamples);
+-    if (m_GraceUs > 0) pacer.setUnderrunGraceUs(m_GraceUs);
++    //
++    // Three frames at least: a capture packet the grace below waited for lands
++    // on a queue that may already hold the next one, and with two the cap
++    // threw the oldest away — one click for the silence, one for the drop.
++    AudioPacer pacer(std::max(3, 30 / frameMs), m_FrameSamples);
++    // The grace never shorter than a frame and a little: WASAPI hands over
++    // 10 ms packets on the device's clock, the pacer ticks on this one, and
++    // the two drift against each other. With 10 ms frames and a 5 ms grace,
++    // every packet arriving 5 to 10 ms after its tick — a phase the drift
++    // walks into and stays in for minutes — went out as silence and then cost
++    // a dropped frame: 78 of each a minute and climbing, heard as crackle
++    // (05/12/2026). The receiver's jitter buffer holds far more than this.
++    const int64_t graceUs =
++        m_GraceUs > 0 ? std::max<int64_t>(m_GraceUs, pacer.framePeriodUs() + 5000) : 0;
++    if (graceUs > 0) pacer.setUnderrunGraceUs(graceUs);
+     pacer.start(steadyNowUs());
+     // What the pacer holds behind each frame it sends, summed over the minute:
+     // the sound's wait in the host, which the grace trades against silence.
+@@ -394,7 +407,7 @@ void WasapiLoopback::runLoop()
+         const int due = pacer.dueFrames(now);
+         for (int i = 0; i < due; ++i) {
+             bool captured = true;
+-            if (m_GraceUs > 0) {
++            if (graceUs > 0) {
+                 const AudioPacer::Take got = pacer.take(frame.data(), now);
+                 if (got == AudioPacer::Take::Deferred) break;
+                 captured = got == AudioPacer::Take::Frame;
+@@ -440,7 +453,7 @@ void WasapiLoopback::runLoop()
+                           " sent as silence, in the last minute; " +
+                           std::to_string(heldTenthsMs / 10) + "." +
+                           std::to_string(heldTenthsMs % 10) + " ms held on average" +
+-                          (m_GraceUs > 0 ? " (grace " + std::to_string(m_GraceUs) +
++                          (graceUs > 0 ? " (grace " + std::to_string(graceUs) +
+                                                " us: " + std::to_string(pacer.deferrals()) +
+                                                " waits for a late capture so far)"
+                                          : std::string()));
 diff --git a/backend/native-host/src/platform/linux/LinuxSession.cpp b/backend/native-host/src/platform/linux/LinuxSession.cpp
 index 65eb067..8251028 100644
 --- a/backend/native-host/src/platform/linux/LinuxSession.cpp

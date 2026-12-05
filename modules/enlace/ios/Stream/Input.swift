@@ -59,10 +59,32 @@ final class Input {
 
   // MARK: - Teclado
 
+  /// Diagnostico de las teclas [ y ] (y solo de esas dos, nada de lo demas
+  /// que se escribe): por donde llego cada pulsacion, que caracter traia y
+  /// que se mando al PC. Va al registro del PC una vez, al cerrar.
+  private(set) var bracketLog: [String] = []
+
+  func noteBracket(_ usage: Int, _ s: String) {
+    guard usage == 0x2f || usage == 0x30, bracketLog.count < 60 else { return }
+    let m = mods
+    let held = [m.ctrl ? "ctrl" : "", m.shift ? "mayus" : "", m.alt ? "alt" : "", m.meta ? "cmd" : ""].filter { !$0.isEmpty }
+    bracketLog.append((usage == 0x2f ? "[ " : "] ") + s + (held.isEmpty ? "" : " con " + held.joined(separator: "+")))
+  }
+
+  static func hex(_ s: String?) -> String {
+    guard let s else { return "-" }
+    return s.isEmpty ? "vacio" : s.unicodeScalars.map { String(format: "U+%04X", $0.value) }.joined(separator: ",")
+  }
+
   /// Pulsacion fisica. false = atajo de la app, no va al PC.
   func down(_ usage: Int, text: String, unmodified: String? = nil) {
-    guard let k = Keys.table[usage], !isHeld(usage), !swallow.contains(usage) else { return }
+    guard let k = Keys.table[usage], !isHeld(usage), !swallow.contains(usage) else {
+      noteBracket(usage, "ignorada (ya pulsada o tragada)")
+      return
+    }
     let m = mods
+    // unmodified solo falta cuando llega por GameController (UIKit no aviso a tiempo).
+    let via = unmodified == nil ? "red" : "uikit"
     // iPadOS entrega pulsaciones de Bloq Mayus que nadie hizo: solo cuenta
     // la tecla fisica, por toggleCaps.
     if usage == 0x39 { return }
@@ -87,6 +109,7 @@ final class Input {
     }
     let normalized = text.precomposedStringWithCanonicalMapping
     if let unmodified, let accent = Keys.localAccent(normalized, unmodified: unmodified, mods: m) {
+      noteBracket(usage, "\(via) car=\(Self.hex(normalized)) sin=\(Self.hex(unmodified)) -> acento en espera \(Self.hex(accent))")
       pendingAccent = accent
       swallow.insert(usage)
       stopRepeat()
@@ -96,6 +119,7 @@ final class Input {
       pendingAccent = nil
       if !m.ctrl, !m.meta, !m.alt, let base = unmodified ?? k.us?[m.shift ? 1 : 0],
         let composed = Keys.completeAccent(accent, text: normalized, base: base, upper: m.shift != caps) {
+        noteBracket(usage, "\(via) car=\(Self.hex(normalized)) tras acento \(Self.hex(accent)) -> texto \(Self.hex(composed))")
         swallow.insert(usage)
         stopRepeat()
         self.text(composed)
@@ -103,6 +127,10 @@ final class Input {
       }
     }
     let t = Keys.typed(k, text: normalized, mods: m, leftAlt: isHeld(0xe2) && !isHeld(0xe6), caps: caps)
+    noteBracket(
+      usage,
+      "\(via) car=\(Self.hex(normalized)) sin=\(Self.hex(unmodified)) -> "
+        + (t.char.map { "caracter \(Self.hex($0))\(t.nonUs ? " (no EE. UU.)" : "")" } ?? "posicion"))
     var next = m
     if Keys.ctrl.contains(usage) { next.ctrl = true }
     if Keys.shift.contains(usage) { next.shift = true }
@@ -139,6 +167,7 @@ final class Input {
 
   func releaseAll() {
     pendingAccent = nil
+    zoomCtrl = false
     stopRepeat()
     held.reversed().forEach { up($0.usage) }
     buttons.forEach { button($0, false) }
@@ -188,11 +217,22 @@ final class Input {
   /// El paso de escala de EscalaPantalla en el PC.
   func scale(_ dir: Int) { withoutMods { chord([0xe0, 0xe2, 0xe1], dir > 0 ? 0x69 : 0x68) } }
 
+  /// Ctrl puesto por el pellizco: se sostiene todo el gesto, como un
+  /// trackpad de Windows, en vez de pulsarse y soltarse en cada paso.
+  private var zoomCtrl = false
+
   func zoom(_ steps: Int) {
-    let addCtrl = !mods.ctrl
-    if addCtrl { down(0xe0, text: "") }
+    if !zoomCtrl && !mods.ctrl {
+      down(0xe0, text: "")
+      zoomCtrl = true
+    }
     emit(["type": "mousewheel", "delta": steps * 120])
-    if addCtrl { up(0xe0) }
+  }
+
+  func zoomEnd() {
+    guard zoomCtrl else { return }
+    zoomCtrl = false
+    up(0xe0)
   }
 
   func secureAttention() { emit(["type": "secureattention"]) }
