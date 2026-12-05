@@ -96,6 +96,38 @@ enum Keys {
     var altGraph = false
   }
 
+  /// AltGr de la distribucion Internacional de EE. UU. de Windows, por uso
+  /// HID: [sin Mayus, con Mayus]. La Option derecha del iPad escribe esto en
+  /// una pulsacion, como AltGr en el PC (AltGr+N es ñ), en vez de lo que
+  /// iPadOS hace con Option, que es la logica del Mac (Option+N deja una ~
+  /// esperando y hay que pulsar N otra vez).
+  static let usIntlAltGr: [Int: [String?]] = [
+    0x1e: ["¡", "¹"], 0x1f: ["²", nil], 0x20: ["³", nil], 0x21: ["¤", "£"], 0x22: ["€", nil],
+    0x23: ["¼", nil], 0x24: ["½", nil], 0x25: ["¾", nil], 0x26: ["‘", nil], 0x27: ["’", nil],
+    0x2d: ["¥", nil], 0x2e: ["×", "÷"],
+    0x14: ["ä", "Ä"], 0x1a: ["å", "Å"], 0x08: ["é", "É"], 0x15: ["®", nil], 0x17: ["þ", "Þ"],
+    0x1c: ["ü", "Ü"], 0x18: ["ú", "Ú"], 0x0c: ["í", "Í"], 0x12: ["ó", "Ó"], 0x13: ["ö", "Ö"],
+    0x2f: ["«", nil], 0x30: ["»", nil], 0x31: ["¬", "¦"],
+    0x04: ["á", "Á"], 0x16: ["ß", "§"], 0x07: ["ð", "Ð"], 0x0f: ["ø", "Ø"], 0x33: ["¶", "°"], 0x34: ["´", "¨"],
+    0x1d: ["æ", "Æ"], 0x06: ["©", "¢"], 0x11: ["ñ", "Ñ"], 0x10: ["µ", nil], 0x36: ["ç", "Ç"], 0x38: ["¿", nil],
+  ]
+
+  /// Lo que AltGr+tecla escribe en Windows, o nil si nada. Bloq Mayus cambia
+  /// las letras que tienen mayuscula (ñ/Ñ), no los signos (ß/§, ©/¢).
+  static func altGr(_ usage: Int, shift: Bool, caps: Bool) -> String? {
+    guard let v = usIntlAltGr[usage] else { return nil }
+    let letter = v[1] != nil && v[0]?.uppercased() == v[1]
+    return (letter ? shift != caps : shift) ? v[1] : v[0]
+  }
+
+  /// La distribucion del iPad pone en esa tecla lo mismo que la de EE. UU.:
+  /// la tabla de arriba solo vale para un teclado con esa disposicion.
+  /// Sin el caracter (llego por GameController) se da por buena.
+  static func layoutMatchesUS(_ k: KeyInfo, unmodified: String?) -> Bool {
+    guard let unmodified, let us = k.us else { return k.us != nil }
+    return us.contains(unmodified) || us.contains(unmodified.lowercased())
+  }
+
   /// Acentos que esperan otra letra: van por posicion y los compone el PC.
   static let accents: Set<String> = ["\u{b4}", "`", "\u{a8}", "^", "~", "\u{2c6}", "\u{2dc}"]
 

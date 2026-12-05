@@ -179,6 +179,18 @@ final class CoreTests: XCTestCase {
     XCTAssertEqual(Keys.completeAccent("´", text: " ", base: " ", upper: false), "´")
     XCTAssertEqual(Keys.completeAccent("´", text: "z", base: "z", upper: false), "ź")
     XCTAssertEqual(Keys.completeAccent("´", text: "1", base: "1", upper: false), "´1")
+    // AltGr de la internacional de Windows, en una pulsacion.
+    XCTAssertEqual(Keys.altGr(0x11, shift: false, caps: false), "ñ")
+    XCTAssertEqual(Keys.altGr(0x11, shift: true, caps: false), "Ñ")
+    XCTAssertEqual(Keys.altGr(0x11, shift: false, caps: true), "Ñ")
+    XCTAssertEqual(Keys.altGr(0x16, shift: false, caps: true), "ß")
+    XCTAssertEqual(Keys.altGr(0x38, shift: false, caps: false), "¿")
+    XCTAssertNil(Keys.altGr(0x0a, shift: false, caps: false))
+    XCTAssertNil(Keys.altGr(0x10, shift: true, caps: false))
+    let n = Keys.table[0x11]!
+    XCTAssertTrue(Keys.layoutMatchesUS(n, unmodified: "n"))
+    XCTAssertTrue(Keys.layoutMatchesUS(n, unmodified: nil))
+    XCTAssertFalse(Keys.layoutMatchesUS(Keys.table[0x2f]!, unmodified: "`"))
     // Internacional: el apostrofo solo, o ante un signo, es apostrofo.
     XCTAssertEqual(Keys.completeAccent("´", text: "[", base: "[", upper: false, spacing: "'"), "'[")
     XCTAssertEqual(Keys.completeAccent("´", text: " ", base: " ", upper: false, spacing: "'"), "'")

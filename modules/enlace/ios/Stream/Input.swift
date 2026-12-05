@@ -110,7 +110,18 @@ final class Input {
       }
     }
     let normalized = text.precomposedStringWithCanonicalMapping
-    if let unmodified, let accent = Keys.localAccent(normalized, unmodified: unmodified, mods: m) {
+    // Las dos Option como en el teclado del PC: la derecha es AltGr y escribe
+    // en una pulsacion (Option derecha+N es ñ); la izquierda es Alt, y con
+    // una letra es un atajo de Windows (Alt+D, Alt+F), no un acento del iPad.
+    let rightAlt = isHeld(0xe6)
+    let leftAlt = isHeld(0xe2) && !rightAlt
+    var altGr: String?
+    if rightAlt, m.alt, !m.ctrl, !m.meta, Keys.layoutMatchesUS(k, unmodified: unmodified) {
+      altGr = Keys.altGr(usage, shift: m.shift, caps: caps)
+    }
+    if altGr != nil { pendingAccent = nil }
+    let altShortcut = m.alt && leftAlt && !m.ctrl && !m.meta && k.code.hasPrefix("Key")
+    if altGr == nil, !altShortcut, let unmodified, let accent = Keys.localAccent(normalized, unmodified: unmodified, mods: m) {
       noteBracket(usage, "\(via) car=\(Self.hex(normalized)) sin=\(Self.hex(unmodified)) -> acento en espera \(Self.hex(accent))")
       pendingAccent = accent
       pendingAccentKey = unmodified
@@ -118,7 +129,7 @@ final class Input {
       stopRepeat()
       return
     }
-    if !Keys.isModifier(usage), let accent = pendingAccent {
+    if altGr == nil, !Keys.isModifier(usage), let accent = pendingAccent {
       pendingAccent = nil
       if !m.ctrl, !m.meta, !m.alt, let base = unmodified ?? k.us?[m.shift ? 1 : 0],
         let composed = Keys.completeAccent(
@@ -131,7 +142,8 @@ final class Input {
         return
       }
     }
-    let t = Keys.typed(k, text: normalized, mods: m, leftAlt: isHeld(0xe2) && !isHeld(0xe6), caps: caps)
+    let t = altGr.map { Keys.Typed(char: $0, nonUs: true, altGraph: true) }
+      ?? Keys.typed(k, text: normalized, mods: m, leftAlt: leftAlt, caps: caps)
     noteBracket(
       usage,
       "\(via) car=\(Self.hex(normalized)) sin=\(Self.hex(unmodified)) -> "
