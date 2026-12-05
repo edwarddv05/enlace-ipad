@@ -409,10 +409,12 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private func checkMic() {
     DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
       guard let self, !self.closed, self.session.micOpen else { return }
-      let flowing = self.session.micFlowing
-      let line = "[Enlace] microfono \(flowing ? "capta audio" : "SIN AUDIO"): \(self.session.micDiagnosis)"
-      Task { await self.session.api.log([line]) }
-      if !flowing { self.say("El micrófono del iPad no está dando audio. Quedó anotado en el PC para revisarlo.") }
+      self.session.micReport { [weak self] flowing, detail in
+        guard let self, !self.closed else { return }
+        let line = "[Enlace] microfono \(flowing ? "capta audio" : "SIN AUDIO"): \(detail)"
+        Task { await self.session.api.log([line]) }
+        if !flowing { self.say("El micrófono del iPad no está dando audio. Quedó anotado en el PC para revisarlo.") }
+      }
     }
   }
 

@@ -3,11 +3,16 @@ import WebRTC
 
 /// Audio propio. La de WebRTC usa el modo de llamada (mono, volumen de voz);
 /// esta reproduce en estereo a 48 kHz como cualquier pelicula, y solo con el
-/// microfono abierto pasa al modo con cancelacion de eco.
+/// microfono abierto pasa a grabar.
+///
+/// Todo el trabajo con la sesion de audio va en una cola propia: activarla o
+/// cambiar de ruta tarda cientos de milisegundos, y en el hilo principal eso
+/// frenaba el puntero.
 final class AudioOut: NSObject, RTCAudioDevice {
   private var delegate: RTCAudioDeviceDelegate?
   private var engine: AVAudioEngine?
   private var observers: [NSObjectProtocol] = []
+  private let q = DispatchQueue(label: "enlace.audio", qos: .userInitiated)
 
   let deviceInputSampleRate: Double = 48000
   let inputIOBufferDuration: TimeInterval = 0.01
@@ -25,20 +30,31 @@ final class AudioOut: NSObject, RTCAudioDevice {
   private(set) var isRecording = false
   /// Abierto desde el menu. Cerrado no se captura nada ni se ve el indicador.
   var micOpen = false {
-    didSet { if micOpen != oldValue { DispatchQueue.main.async { self.restart() } } }
+    didSet { if micOpen != oldValue { q.async { self.restart() } } }
   }
   private var converter: AVAudioConverter?
+  /// Cuando arranco el motor: los avisos de cambio de configuracion que llegan
+  /// justo despues son del propio arranque y no deben reiniciarlo otra vez.
+  private var startedAt: CFTimeInterval = 0
 
-  /// Diagnostico del microfono: cuadros entregados a WebRTC desde que se abrio
-  /// y el ultimo problema visto. Lo lee la vista unos segundos despues.
-  private(set) var micFrames = 0
-  private(set) var micIssue = ""
+  // Diagnostico del microfono (solo en la cola `q`, salvo micFrames, que lo
+  // suma el hilo de la grabacion).
+  private var micFrames = 0
+  private var micIssue = ""
   private var micFormat = "-"
+  private var micRoute = "-"
+  private var micEcho = false
 
-  var micState: String {
-    let cat = AVAudioSession.sharedInstance().category.rawValue.replacingOccurrences(of: "AVAudioSessionCategory", with: "")
-    return "abierto=\(micOpen) grabando=\(isRecording) reproduciendo=\(isPlaying) motor=\(engine?.isRunning ?? false) "
-      + "categoria=\(cat) entrada=\(micFormat) cuadros=\(micFrames)" + (micIssue.isEmpty ? "" : " problema=\(micIssue)")
+  /// En el hilo principal: si el iPad capta audio, y el detalle para el registro del PC.
+  func report(_ done: @escaping (Bool, String) -> Void) {
+    q.async {
+      let cat = AVAudioSession.sharedInstance().category.rawValue.replacingOccurrences(of: "AVAudioSessionCategory", with: "")
+      let line = "abierto=\(self.micOpen) grabando=\(self.isRecording) reproduciendo=\(self.isPlaying) motor=\(self.engine?.isRunning ?? false) "
+        + "categoria=\(cat) \(self.micRoute) eco=\(self.micEcho ? "si" : "no") entrada=\(self.micFormat) cuadros=\(self.micFrames)"
+        + (self.micIssue.isEmpty ? "" : " problema=\(self.micIssue)")
+      let flowing = self.micFrames > 0
+      DispatchQueue.main.async { done(flowing, line) }
+    }
   }
 
   func initialize(with delegate: RTCAudioDeviceDelegate) -> Bool {
@@ -46,14 +62,30 @@ final class AudioOut: NSObject, RTCAudioDevice {
     isInitialized = true
     let c = NotificationCenter.default
     observers = [
-      c.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
+      c.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] n in
         let t = (n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init(rawValue:))
-        if t == .ended { self?.restart() }
+        if t == .ended { self?.q.async { self?.restart() } }
       },
-      c.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in self?.restart() },
-      c.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] n in
+      c.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil) { [weak self] _ in
+        self?.q.async { self?.restart() }
+      },
+      c.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: nil) { [weak self] n in
         // Auriculares conectados o quitados: el motor se para solo.
-        if let self, n.object as? AVAudioEngine === self.engine { self.restart() }
+        guard let self else { return }
+        self.q.async {
+          guard let e = n.object as? AVAudioEngine, e === self.engine, CACurrentMediaTime() - self.startedAt > 1 else { return }
+          self.restart()
+        }
+      },
+      c.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] n in
+        // Con el microfono abierto, unos AirPods que se conectan o se van
+        // cambian si hace falta la cancelacion de eco.
+        let r = (n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
+        guard let self, r == .newDeviceAvailable || r == .oldDeviceUnavailable else { return }
+        self.q.async {
+          guard self.capturing, CACurrentMediaTime() - self.startedAt > 1 else { return }
+          self.restart()
+        }
       },
     ]
     return true
@@ -76,14 +108,14 @@ final class AudioOut: NSObject, RTCAudioDevice {
 
   func startPlayout() -> Bool {
     isPlaying = true
-    DispatchQueue.main.async { self.run() }
+    q.async { self.run() }
     return true
   }
 
   func stopPlayout() -> Bool {
     isPlaying = false
     isPlayoutInitialized = false
-    DispatchQueue.main.async { self.halt() }
+    q.async { self.halt() }
     return true
   }
 
@@ -94,14 +126,14 @@ final class AudioOut: NSObject, RTCAudioDevice {
 
   func startRecording() -> Bool {
     isRecording = true
-    DispatchQueue.main.async { self.restart() }
+    q.async { self.restart() }
     return true
   }
 
   func stopRecording() -> Bool {
     isRecording = false
     isRecordingInitialized = false
-    DispatchQueue.main.async { self.restart() }
+    q.async { self.restart() }
     return true
   }
 
@@ -123,22 +155,49 @@ final class AudioOut: NSObject, RTCAudioDevice {
   private func run() {
     guard isPlaying, engine == nil, let delegate else { return }
     let s = AVAudioSession.sharedInstance()
-    let mic = capturing
+    var mic = capturing
     if mic {
       micFrames = 0
       micIssue = ""
+      micEcho = false
+      if AVAudioApplication.shared.recordPermission != .granted {
+        micIssue = "sin permiso del microfono"
+        mic = false
+      }
+    }
+    if mic {
+      // Solo A2DP: los AirPods siguen en alta calidad y la voz sale del
+      // microfono del iPad. El modo manos libres (HFP) bajaria el sonido del
+      // PC a calidad de telefono y le quitaria ancho de banda al mouse Bluetooth.
       do { try s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP]) } catch {
         micIssue = "categoria: \(error.localizedDescription)"
+        mic = false
       }
-    } else {
-      try? s.setCategory(.playback, mode: .default, options: [])
     }
+    if !mic { try? s.setCategory(.playback, mode: .default, options: []) }
     try? s.setPreferredSampleRate(48000)
     try? s.setPreferredIOBufferDuration(0.005)
-    try? s.setActive(true)
+    do { try s.setActive(true) } catch {
+      NSLog("[Enlace] audio activar: \(error)")
+      if mic { micIssue = "activar: \(error.localizedDescription)" }
+    }
+    if mic {
+      if let builtIn = s.availableInputs?.first(where: { $0.portType == .builtInMic }) { try? s.setPreferredInput(builtIn) }
+      let outs = s.currentRoute.outputs.map(\.portType.rawValue).joined(separator: "+")
+      let ins = s.currentRoute.inputs.map(\.portType.rawValue).joined(separator: "+")
+      micRoute = "salida=\(outs.isEmpty ? "-" : outs) entrada=\(ins.isEmpty ? "-" : ins) disponible=\(s.isInputAvailable)"
+      if start(delegate, mic: true) { return }
+      // Sin microfono, pero el sonido del PC sigue: antes se cortaba todo.
+      try? s.setCategory(.playback, mode: .default, options: [])
+      try? s.setActive(true)
+    }
+    _ = start(delegate, mic: false)
+  }
+
+  private func start(_ delegate: RTCAudioDeviceDelegate, mic: Bool) -> Bool {
     guard let fmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000, channels: 2, interleaved: true),
       let mix = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)
-    else { return }
+    else { return false }
     let get = delegate.getPlayoutData
     let src = AVAudioSourceNode(format: fmt) { silence, time, frames, list in
       var flags = AudioUnitRenderActionFlags()
@@ -150,36 +209,58 @@ final class AudioOut: NSObject, RTCAudioDevice {
       return noErr
     }
     let e = AVAudioEngine()
-    if mic { listen(e) }
+    if mic, !listen(e) { return false }
     e.attach(src)
     e.connect(src, to: e.mainMixerNode, format: mix)
     do {
       try e.start()
       engine = e
+      startedAt = CACurrentMediaTime()
+      return true
     } catch {
       NSLog("[Enlace] audio: \(error)")
-      if mic { micIssue = "motor: \(error.localizedDescription)" }
+      if mic {
+        micIssue = "motor: \(error.localizedDescription)"
+        e.inputNode.removeTap(onBus: 0)
+        converter = nil
+      }
+      return false
     }
   }
 
-  /// El microfono a 48 kHz mono, con la cancelacion de eco de iPadOS: sin ella
-  /// el PC se oiria a si mismo por el altavoz del iPad.
-  private func listen(_ e: AVAudioEngine) {
+  /// El microfono a 48 kHz mono. La cancelacion de eco de iPadOS solo hace
+  /// falta si el sonido sale por el altavoz del iPad (si no, el PC se oiria a
+  /// si mismo); con AirPods o auriculares no hay eco, y ademas con salida
+  /// Bluetooth deja la entrada sin formato (0 Hz) y el motor no arranca.
+  private func listen(_ e: AVAudioEngine) -> Bool {
     let input = e.inputNode
-    do { try input.setVoiceProcessingEnabled(true) } catch {
-      NSLog("[Enlace] eco: \(error)")
-      micIssue = "eco: \(error.localizedDescription)"
+    let s = AVAudioSession.sharedInstance()
+    let speaker = s.currentRoute.outputs.contains { $0.portType == .builtInSpeaker || $0.portType == .builtInReceiver }
+    if speaker {
+      do {
+        try input.setVoiceProcessingEnabled(true)
+        micEcho = true
+      } catch {
+        NSLog("[Enlace] eco: \(error)")
+      }
     }
-    let inFmt = input.outputFormat(forBus: 0)
+    var inFmt = input.outputFormat(forBus: 0)
+    if inFmt.sampleRate == 0, micEcho {
+      try? input.setVoiceProcessingEnabled(false)
+      micEcho = false
+      inFmt = input.outputFormat(forBus: 0)
+    }
     micFormat = "\(Int(inFmt.sampleRate))Hz/\(inFmt.channelCount)ch"
-    guard inFmt.sampleRate > 0, let want = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000, channels: 1, interleaved: true),
+    guard inFmt.sampleRate > 0, inFmt.channelCount > 0,
+      let want = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000, channels: 1, interleaved: true),
       let conv = AVAudioConverter(from: inFmt, to: want), let deliver = delegate?.deliverRecordedData
     else {
       micIssue = "sin entrada utilizable (\(micFormat))"
-      return
+      return false
     }
     converter = conv
     let ratio = 48000 / inFmt.sampleRate
+    var reported = false
     input.installTap(onBus: 0, bufferSize: 480, format: inFmt) { [weak self] b, _ in
       guard let out = AVAudioPCMBuffer(pcmFormat: want, frameCapacity: AVAudioFrameCount(Double(b.frameLength) * ratio) + 64) else { return }
       var fed = false
@@ -193,14 +274,21 @@ final class AudioOut: NSObject, RTCAudioDevice {
         st.pointee = .haveData
         return b
       }
-      guard err == nil, out.frameLength > 0 else {
-        self?.micIssue = "conversion: \(err?.localizedDescription ?? "0 cuadros")"
-        return
+      var problem: String?
+      if err == nil, out.frameLength > 0 {
+        var flags = AudioUnitRenderActionFlags()
+        var ts = AudioTimeStamp()
+        let st = deliver(&flags, &ts, 1, out.frameLength, out.audioBufferList, nil, nil)
+        if st == noErr { self?.micFrames += Int(out.frameLength) } else { problem = "WebRTC rechazo el audio (\(st))" }
+      } else {
+        problem = "conversion: \(err?.localizedDescription ?? "0 cuadros")"
       }
-      var flags = AudioUnitRenderActionFlags()
-      var ts = AudioTimeStamp()
-      let st = deliver(&flags, &ts, 1, out.frameLength, out.audioBufferList, nil, nil)
-      if st == noErr { self?.micFrames += Int(out.frameLength) } else { self?.micIssue = "WebRTC rechazo el audio (\(st))" }
+      // Una sola vez por apertura, y en la cola del audio.
+      if let problem, !reported {
+        reported = true
+        self?.q.async { self?.micIssue = problem }
+      }
     }
+    return true
   }
 }

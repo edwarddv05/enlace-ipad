@@ -339,9 +339,14 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   }
 
   var micOpen: Bool { audio?.micOpen ?? false }
-  /// Si el iPad esta captando audio, y el detalle para el registro del PC.
-  var micFlowing: Bool { (audio?.micFrames ?? 0) > 0 }
-  var micDiagnosis: String { (audio?.micState ?? "sin audio") + " pista=\(micTrack?.isEnabled ?? false)" }
+  /// En el hilo principal: si el iPad esta captando audio, y el detalle para
+  /// el registro del PC.
+  func micReport(_ done: @escaping (Bool, String) -> Void) {
+    guard let audio else { return done(false, "sin audio") }
+    audio.report { [weak self] flowing, line in
+      done(flowing, line + " pista=\(self?.micTrack?.isEnabled ?? false)")
+    }
+  }
 
   func setMic(_ on: Bool) {
     audio?.micOpen = on
