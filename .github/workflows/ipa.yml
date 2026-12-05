@@ -1,13 +1,23 @@
 # La app completa, sin firmar.
+#
+# Dos caches entre compilaciones de la misma rama: ccache para el C, C++ y
+# Objective-C (los modulos de Expo y los nativos; React Native ya viene
+# precompilado) y los Pods ya descargados. La primera compilacion tras un
+# cambio de dependencias tarda lo de siempre y llena las caches.
 name: ipa
 on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: write
 jobs:
   build:
     runs-on: macos-26
     timeout-minutes: 45
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_MAXSIZE: 2G
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -16,20 +26,44 @@ jobs:
           cache: npm
       - run: npm ci
       - run: bash scripts/webrtc.sh
+      - name: ccache
+        run: |
+          brew install ccache >/dev/null
+          ccache --version | head -1
+      - uses: actions/cache/restore@v4
+        id: ccache
+        with:
+          path: .ccache
+          key: ccache-ios-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            ccache-ios-${{ github.ref_name }}-
+            ccache-ios-
       - run: npx expo prebuild -p ios --no-install
         env:
           CI: 1
           EXPO_NO_TELEMETRY: 1
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ios/Pods
+            ~/Library/Caches/CocoaPods
+          key: pods-${{ hashFiles('package-lock.json', 'app.json', 'modules/**/*.podspec', 'scripts/webrtc.sh') }}
       - run: pod install
         working-directory: ios
+        env:
+          USE_CCACHE: 1
       - name: Compilar sin firma
         run: |
           set -o pipefail
+          ccache -z >/dev/null
           W=$(ls -d ios/*.xcworkspace | head -1)
           S=$(basename "$W" .xcworkspace)
           xcodebuild -workspace "$W" -scheme "$S" -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= COMPILER_INDEX_STORE_ENABLE=NO \
-            build > build.log 2>&1 || { grep -E "error:|fatal|BUILD FAILED" build.log | sort -u | head -60; tail -30 build.log; exit 1; }
+            -showBuildTimingSummary build > build.log 2>&1 || { grep -E "error:|fatal|BUILD FAILED" build.log | sort -u | head -60; tail -30 build.log; exit 1; }
+          # Donde se fue el tiempo, y cuanto sirvio la cache.
+          sed -n '/Build Timing Summary/,$p' build.log | head -40
+          ccache -s
           A=build/Build/Products/Release-iphoneos/Enlace.app; ls -d "$A"
           mkdir Payload && cp -R "$A" Payload/
           ls Payload/*.app Payload/*.app/Frameworks
@@ -42,3 +76,20 @@ jobs:
           path: Enlace.ipa
           retention-days: 7
           compression-level: 0
+      # Solo una cache de ccache por rama: la anterior se borra para no
+      # llenar los 10 GB de cache del repositorio con copias casi iguales.
+      - name: Guardar ccache
+        if: success()
+        run: |
+          ccache --cleanup >/dev/null
+          old="${{ steps.ccache.outputs.cache-matched-key }}"
+          case "$old" in
+            "ccache-ios-${{ github.ref_name }}-"*) gh cache delete "$old" -R "${{ github.repository }}" 2>/dev/null || true ;;
+          esac
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/cache/save@v4
+        if: success()
+        with:
+          path: .ccache
+          key: ccache-ios-${{ github.ref_name }}-${{ github.sha }}
