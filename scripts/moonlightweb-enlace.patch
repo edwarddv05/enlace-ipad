@@ -81,7 +81,7 @@ index 65eb067..8251028 100644
              const int timeoutMs = refineSoon ? refineTimeoutMs : idleTimeoutMs;
  
 diff --git a/backend/native-host/src/platform/windows/WindowsSession.cpp b/backend/native-host/src/platform/windows/WindowsSession.cpp
-index 51698c2..d2e6d3a 100644
+index 51698c2..b85b267 100644
 --- a/backend/native-host/src/platform/windows/WindowsSession.cpp
 +++ b/backend/native-host/src/platform/windows/WindowsSession.cpp
 @@ -57,6 +57,8 @@
@@ -109,7 +109,27 @@ index 51698c2..d2e6d3a 100644
          // How long a perfectly still desktop may go without sending anything,
          // when the client has asked for nothing in particular.
          //
-@@ -2944,8 +2955,15 @@ private:
+@@ -2815,6 +2826,19 @@ private:
+             emitLater(frameNumber, stamps);
+             noteReal();
+         };
++        // The still-screen floor on a wake that sent nothing. The timeout is
++        // not the only such wake: with the client drawing the pointer, every
++        // move of it wakes the loop as pointer-only and sends nothing, so
++        // while the viewer moved the mouse over a still desktop the acquire
++        // never timed out, the floor never ran, and a 60 fps floor went out
++        // at the desktop's own 30 presents a second (05/12/2026).
++        auto floorIfDue = [&]() -> bool {
++            if (!m_Pipeline->outputWidth() || awaitingPicture) return true;
++            if (steadyNowUs() - lastSentUs < floorIntervalUs()) return true;
++            if (!emit(frameNumber, resendStamps(steadyNowUs()), error)) return false;
++            lastSentUs = steadyNowUs();
++            return true;
++        };
+ 
+         m_LoopStartUs = steadyNowUs();
+         m_LoopGateGen = m_DesktopGate ? m_DesktopGate->generation() : 0;
+@@ -2944,8 +2968,15 @@ private:
              // wait — a client that asked for nothing still sleeps the full
              // 100 ms on an idle desktop.
              const int64_t idleIntervalUs = floorIntervalUs();
@@ -127,6 +147,28 @@ index 51698c2..d2e6d3a 100644
                                            : kAcquireTimeoutMs;
              // A picture held for the decode credit or the link is looked at
              // every millisecond: it goes the moment the credit is back.
+@@ -3243,12 +3274,15 @@ private:
+             // did not, so it is re-converted from our own copy with the cursor
+             // at its new place.
+             if (status == capture::AcquireStatus::PointerOnly) {
+-                if (!m_CompositeCursor.load()) continue;
+-                if (!m_Pipeline->hasHeld()) continue;
+-                // A pointer Windows paints into the desktop itself moves with
+-                // the desktop, not apart from it: there is nothing of ours to
+-                // redraw, and our copy is the picture from before it moved.
+-                if (m_Capture->cursor().inImage) continue;
++                // Nothing of ours to redraw: the client draws the pointer, or
++                // there is no copy to draw it on, or Windows paints it into
++                // the desktop itself, which moves with the desktop and not
++                // apart from it. The floor still owes its picture.
++                if (!m_CompositeCursor.load() || !m_Pipeline->hasHeld() ||
++                    m_Capture->cursor().inImage) {
++                    if (!refining && !floorIfDue()) return;
++                    continue;
++                }
+                 m_CursorDirty.store(false);
+                 const int64_t submittedUs = steadyNowUs();
+                 if (!m_Pipeline->convertHeld(*m_Capture, m_Capture->cursor(), cursorDraw(),
 diff --git a/backend/src/common/PrivilegedPlace.cpp b/backend/src/common/PrivilegedPlace.cpp
 index ef113e3..5d0f426 100644
 --- a/backend/src/common/PrivilegedPlace.cpp
