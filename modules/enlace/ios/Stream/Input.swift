@@ -147,7 +147,21 @@ final class Input {
     state(force: true)
   }
 
-  private func releaseMods() { held.filter { Keys.isModifier($0.usage) }.reversed().forEach { up($0.usage) } }
+  /// Suelta los modificadores para un atajo de la app (⌘C, ⌘V, ⌘.). Win o Alt
+  /// soltados sin otra tecla en medio abren el menu Inicio o la barra de menus
+  /// en Windows: antes va una tecla que no escribe nada (VK 0xE8).
+  private func releaseMods() {
+    let mods = held.filter { Keys.isModifier($0.usage) }
+    if mods.contains(where: { Keys.meta.contains($0.usage) || Keys.alt.contains($0.usage) }) { mask() }
+    mods.reversed().forEach { up($0.usage) }
+  }
+
+  private func mask() {
+    let m: [String: Any] = ["keyCode": Keys.maskVk, "code": "", "key": "", "char": NSNull(), "nonUs": false, "dead": false, "hold": false, "gaming": false]
+    let f = flags(mods)
+    emit(m.merging(f) { $1 }.merging(["type": "keydown"]) { $1 })
+    emit(m.merging(f) { $1 }.merging(["type": "keyup"]) { $1 })
+  }
 
   /// Suelta los modificadores, actua y los vuelve a poner.
   func withoutMods(_ f: () -> Void) {

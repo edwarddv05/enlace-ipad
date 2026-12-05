@@ -14,13 +14,17 @@ export type Settings = {
   naturalScroll: boolean;
   stats: boolean;
 };
-type State = { ready: boolean; pcs: Pc[]; settings: Settings; probe: (Probe & { os: string }) | null };
+type State = { ready: boolean; version: number; pcs: Pc[]; settings: Settings; probe: (Probe & { os: string }) | null };
+
+/** 2: Automático ya incluye TCP; el "TCP" que trajo por defecto una version anterior vuelve a Automático. */
+const VERSION = 2;
 
 const KEY = 'enlace.v1';
 let state: State = {
   ready: false,
+  version: VERSION,
   pcs: [],
-  settings: { fps: 0, mbps: 100, transport: 'tcp', color: 'auto', capture: true, sensitivity: 1, naturalScroll: true, stats: false },
+  settings: { fps: 0, mbps: 100, transport: 'auto', color: 'auto', capture: true, sensitivity: 1, naturalScroll: true, stats: false },
   probe: null,
 };
 const listeners = new Set<() => void>();
@@ -49,7 +53,9 @@ export async function load() {
   } catch {
     // Datos ilegibles: se empieza de cero.
   }
-  update({ pcs: saved.pcs ?? [], probe: saved.probe ?? null, settings: { ...state.settings, ...saved.settings }, ready: true });
+  const settings = { ...state.settings, ...saved.settings };
+  if ((saved.version ?? 1) < 2) settings.transport = 'auto';
+  update({ pcs: saved.pcs ?? [], probe: saved.probe ?? null, settings, version: VERSION, ready: true });
 }
 
 export function useStore(): State {

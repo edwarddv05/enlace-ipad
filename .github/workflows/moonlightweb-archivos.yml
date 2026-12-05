@@ -2,7 +2,7 @@ name: moonlightweb-archivos
 on:
   workflow_dispatch:
   push:
-    branches: [codex/enlace-portapapeles-20261202-2031]
+    branches: [revision-enlace]
     paths:
       - .github/workflows/moonlightweb-archivos.yml
       - scripts/moonlightweb-file-clipboard.patch

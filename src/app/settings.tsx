@@ -34,13 +34,15 @@ export default function SettingsScreen() {
     <>
       <Stack.Screen options={{ headerLeft: closeButton }} />
       <ScrollView style={{ backgroundColor: color.page }} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={s.page}>
-        <Section title="Conexión" footer="El cambio se aplica al abrir la siguiente transmisión.">
+        <Section
+          title="Conexión"
+          footer="Automático usa UDP, que tiene menos retraso, y TCP en la misma conexión si la red bloquea UDP. Solo TCP sirve si UDP llega pero va mal. Se aplica en la siguiente transmisión.">
           <Choice
             title="Transporte"
             value={v.transport}
             options={[
               { label: 'Automático', value: 'auto' },
-              { label: 'TCP', value: 'tcp' },
+              { label: 'Solo TCP', value: 'tcp' },
             ]}
             onChange={(transport) => setSettings({ transport })}
           />

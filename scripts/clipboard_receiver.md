@@ -1,6 +1,6 @@
 # Pegar archivos del iPad en el PC
 
-Esta función utiliza el canal WebRTC de la transmisión de Enlace. MoonlightWeb solo la anuncia a las sesiones con permiso para usar el portapapeles de este PC. El PIN y la dirección de la sesión son los de MoonlightWeb.
+Esta función usa la conexión WebRTC de la transmisión de Enlace, en un canal propio (id 6) para que un envío grande no retrase el mouse ni el teclado. MoonlightWeb solo la anuncia a las sesiones con permiso para usar el portapapeles de este PC; si una sesión sin permiso lo intenta, el PC lo rechaza al momento. Con un MoonlightWeb parcheado antes de este cambio, Enlace usa el canal de entrada como antes. El PIN y la dirección de la sesión son los de MoonlightWeb.
 
 Se necesita Enlace con la función y MoonlightWeb 0.5.0 con el parche `moonlightweb-file-clipboard.patch`. El flujo de trabajo `moonlightweb-archivos.yml` compila la versión para Windows x64 a partir del código fuente de [MoonlightWeb 0.5.0](https://github.com/linckosz/moonlight-web/tree/v0.5.0).
 

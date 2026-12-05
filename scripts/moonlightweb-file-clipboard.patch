@@ -79,7 +79,7 @@ index 928e7d7..930694d 100644
  
      switch (read.kind) {
 diff --git a/backend/src/streaming/DataChannelRelay.cpp b/backend/src/streaming/DataChannelRelay.cpp
-index 426b2ad..09b75da 100644
+index 426b2ad..fc10d99 100644
 --- a/backend/src/streaming/DataChannelRelay.cpp
 +++ b/backend/src/streaming/DataChannelRelay.cpp
 @@ -17,8 +17,22 @@
@@ -123,7 +123,7 @@ index 426b2ad..09b75da 100644
  // ============================================================================
  // HEVC VPS/SPS patching helpers
  // Chrome Windows HEVC decoder may produce a black frame from the initial
-@@ -470,6 +495,196 @@ static bool patchHevcKeyframe(QByteArray& data)
+@@ -470,6 +495,212 @@ static bool patchHevcKeyframe(QByteArray& data)
  
  // ============================================================================
  
@@ -248,36 +248,50 @@ index 426b2ad..09b75da 100644
 +};
 +
 +static void sendFilePasteAck(const std::shared_ptr<rtc::DataChannel>& channel, const QString& id, int seq,
-+                             const QString& error = {})
++                             const QString& error = {}, const QString& code = {})
 +{
 +    if (!channel || !channel->isOpen()) return;
 +    QJsonObject message{{QStringLiteral("type"), QStringLiteral("fileclipboardack")},
 +                        {QStringLiteral("id"), id}, {QStringLiteral("seq"), seq}};
 +    if (!error.isEmpty()) message.insert(QStringLiteral("error"), error);
++    if (!code.isEmpty()) message.insert(QStringLiteral("code"), code);
 +    try {
 +        channel->send(QJsonDocument(message).toJson(QJsonDocument::Compact).toStdString());
 +    } catch (const std::exception&) {}
 +}
 +
-+void DataChannelRelay::onClipboardFileMessage(const QJsonObject& msg)
++// @p reply: the channel the message came on (the files channel, or the input
++// channel of a client from before it). @p allowed: the clipboard is on and the
++// session unrestricted, read by the caller where the policy may be read.
++void DataChannelRelay::onClipboardFileMessage(const QJsonObject& msg,
++                                              const std::shared_ptr<rtc::DataChannel>& reply,
++                                              bool allowed)
 +{
 +#ifdef Q_OS_WIN
-+    if (!m_ClipboardEnabled || !m_InputPolicy.unrestricted()) return;
 +    const QString operation = msg.value(QStringLiteral("op")).toString();
 +    const QString id = msg.value(QStringLiteral("id")).toString();
 +    const int seq = msg.value(QStringLiteral("seq")).toInt(-1);
 +    static const QRegularExpression token(QStringLiteral("^[0-9a-f]{32}$"));
 +    if (seq < 0 || !token.match(id).hasMatch()) return;
-+    auto fail = [this, &id, seq](const QString& error) {
++    std::lock_guard<std::mutex> lk(m_ClipboardFilesMutex);
++    // Said at once: without an answer the client would wait for its timeout.
++    if (!allowed) {
 +        m_ClipboardFiles.reset();
-+        sendFilePasteAck(m_InputDc, id, seq, error);
++        if (operation != QLatin1String("cancel"))
++            sendFilePasteAck(reply, id, seq, QStringLiteral("This session may not paste files on this PC."),
++                             QStringLiteral("forbidden"));
++        return;
++    }
++    auto fail = [this, &reply, &id, seq](const QString& error) {
++        m_ClipboardFiles.reset();
++        sendFilePasteAck(reply, id, seq, error);
 +    };
 +    if (operation == QLatin1String("begin") && seq == 0) {
 +        m_ClipboardFiles = std::make_unique<ClipboardFilePaste>();
 +        m_ClipboardFiles->id = id;
 +        if (!m_ClipboardFiles->prepare(msg.value(QStringLiteral("files")).toArray()))
 +            return fail(QStringLiteral("Windows could not prepare the files (32 files, 256 MB per paste)."));
-+        return sendFilePasteAck(m_InputDc, id, seq);
++        return sendFilePasteAck(reply, id, seq);
 +    }
 +    if (!m_ClipboardFiles || m_ClipboardFiles->id != id) return;
 +    if (operation == QLatin1String("cancel")) {
@@ -289,7 +303,7 @@ index 426b2ad..09b75da 100644
 +    if (operation == QLatin1String("chunk")) {
 +        if (!m_ClipboardFiles->append(msg.value(QStringLiteral("data"))))
 +            return fail(QStringLiteral("Windows could not save the received data."));
-+        if (msg.value(QStringLiteral("reply")).toBool()) sendFilePasteAck(m_InputDc, id, seq);
++        if (msg.value(QStringLiteral("reply")).toBool()) sendFilePasteAck(reply, id, seq);
 +        return;
 +    }
 +    if (operation != QLatin1String("finish") || !m_ClipboardFiles->complete())
@@ -298,7 +312,7 @@ index 426b2ad..09b75da 100644
 +    const auto directory = m_ClipboardFiles->directory;
 +    const auto urls = m_ClipboardFiles->urls;
 +    m_ClipboardFiles.reset();
-+    const std::weak_ptr<rtc::DataChannel> channel = m_InputDc;
++    const std::weak_ptr<rtc::DataChannel> channel = reply;
 +    QMetaObject::invokeMethod(ClipboardBridge::instance(), [directory, urls, channel, id, seq]() {
 +        const auto dc = channel.lock();
 +        if (!dc || !dc->isOpen()) return;
@@ -314,37 +328,96 @@ index 426b2ad..09b75da 100644
 +    }, Qt::QueuedConnection);
 +#else
 +    Q_UNUSED(msg);
++    Q_UNUSED(reply);
++    Q_UNUSED(allowed);
 +#endif
 +}
 +
  DataChannelRelay::DataChannelRelay(IMediaEngine* engine, QObject* parent)
      : RelayBase(parent)
      , m_Shim(engine)
-@@ -1401,7 +1616,11 @@ void DataChannelRelay::createDataChannels()
+@@ -1401,9 +1632,18 @@ void DataChannelRelay::createDataChannels()
              if (m_ClipboardEnabled) {
                  // Advertise clipboard sync, then push the current host
                  // clipboard once so copy-before-connect pastes locally.
+-                static const char kCaps[] = "{\"type\":\"clipboardcaps\",\"available\":true}";
++                // Files (Windows): only to a session that may paste them, and
++                // on their own channel, so they never queue ahead of input.
++                QJsonObject caps{{QStringLiteral("type"), QStringLiteral("clipboardcaps")},
++                                 {QStringLiteral("available"), true}};
 +#ifdef Q_OS_WIN
-+                static const char kCaps[] = "{\"type\":\"clipboardcaps\",\"available\":true,\"files\":true}";
-+#else
-                 static const char kCaps[] = "{\"type\":\"clipboardcaps\",\"available\":true}";
++                if (m_InputPolicy.unrestricted()) {
++                    caps.insert(QStringLiteral("files"), true);
++                    if (m_FilesDc) caps.insert(QStringLiteral("filesChannel"), kFilesChannelId);
++                }
 +#endif
                  try {
-                     m_InputDc->send(std::string(kCaps));
+-                    m_InputDc->send(std::string(kCaps));
++                    m_InputDc->send(QJsonDocument(caps).toJson(QJsonDocument::Compact).toStdString());
                  } catch (const std::exception&) {}
-@@ -1949,6 +2168,10 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
+                 ClipboardBridge::instance()->requestAnnounce();
+             }
+@@ -1454,6 +1694,39 @@ void DataChannelRelay::createDataChannels()
+         });
+     }
+ 
++    // --- Files DataChannel (Enlace: files pasted from the iPad, Windows) ---
++    // Ordered and reliable like input, but a stream of its own: a paste of
++    // many MB is chunked here, and SCTP's per-stream scheduling lets the input
++    // channel's messages go between its chunks instead of behind them.
++    // Negotiated, so it adds nothing to the offer; advertised in clipboardcaps.
++#ifdef Q_OS_WIN
++    if (m_ClipboardEnabled) {
++        rtc::DataChannelInit filesConfig;
++        filesConfig.negotiated = true;
++        filesConfig.id = kFilesChannelId;
++        m_FilesDc = m_Pc->createDataChannel("files", filesConfig);
++        if (m_FilesDc) {
++            // Its own pointer, not the member: stop() resets that one on the relay thread.
++            const std::weak_ptr<rtc::DataChannel> weak = m_FilesDc;
++            m_FilesDc->onMessage([this, weak](const std::variant<rtc::binary, rtc::string>& msg) {
++                if (!std::holds_alternative<rtc::string>(msg) || m_Stopping.load()) return;
++                const auto dc = weak.lock();
++                if (!dc) return;
++                const QJsonObject o =
++                    QJsonDocument::fromJson(QByteArray::fromStdString(std::get<rtc::string>(msg))).object();
++                if (o.value(QStringLiteral("type")).toString() != QLatin1String("fileclipboard")) return;
++                bool allowed;
++                {
++                    std::lock_guard<std::mutex> lk(m_InputMutex);
++                    allowed = m_ClipboardEnabled && m_InputPolicy.unrestricted();
++                }
++                // The file writes run outside the input lock: input never waits on them.
++                onClipboardFileMessage(o, dc, allowed);
++            });
++        }
++    }
++#endif
++
+     // --- HID DataChannel (the HID passthrough's input reports, plan P2) ---
+     // Unordered and never retransmitted: each report carries the device's
+     // whole state, so the next one repairs a loss, and the page sends an
+@@ -1949,6 +2222,10 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
      if (!InputMsg::allowed(type, m_InputPolicy)) return;
      // Somebody using the stream, for a booth's idle take-over (InputActivity).
      InputActivity::noteIfActivity(type);
 +    if (type == QLatin1String("fileclipboard")) {
-+        onClipboardFileMessage(msg);
++        onClipboardFileMessage(msg, m_InputDc, m_ClipboardEnabled && m_InputPolicy.unrestricted());
 +        return;
 +    }
  
      // A message the client stamped (the click → flag probe, the uplink bench)
      // is answered once handled, whatever its type: when it arrived, and, by the
+@@ -3257,6 +3534,7 @@ void DataChannelRelay::stop()
+ 
+     closeDc(m_InputDc, "input");
+     closeDc(m_HidDc, "hid");
++    closeDc(m_FilesDc, "files");
+ 
+     // The bench's Ultra stream: its channel closed first, so a send blocked on
+     // it returns, then its sender joined. What the queue threw away is the
 diff --git a/backend/src/streaming/DataChannelRelay.h b/backend/src/streaming/DataChannelRelay.h
-index ebd81e0..3bf19bd 100644
+index ebd81e0..8722ae2 100644
 --- a/backend/src/streaming/DataChannelRelay.h
 +++ b/backend/src/streaming/DataChannelRelay.h
 @@ -88,6 +88,8 @@ class SctpFlood;
@@ -356,19 +429,24 @@ index ebd81e0..3bf19bd 100644
  class DataChannelRelay : public RelayBase
  {
      Q_OBJECT
-@@ -243,6 +245,7 @@ private:
+@@ -243,6 +245,9 @@ private:
      // @p recvUs: the host's steady clock (µs) when the message came off the
      // channel; 0 for "now". Echoed to the client for a stamped message.
      void onInputMessage(const std::string& message, int64_t recvUs = 0);
-+    void onClipboardFileMessage(const QJsonObject& msg);
++    void onClipboardFileMessage(const QJsonObject& msg, const std::shared_ptr<rtc::DataChannel>& reply, bool allowed);
++    /// Enlace's files channel (negotiated): ids 0, 2, 3, 4 and 5 are taken.
++    static constexpr int kFilesChannelId = 6;
      // The reply to an input message that carried a `stamp` (T7 of the radios
      // plan): when it arrived and when its handling ended, on the host's
      // steady clock, so the client can split a click into its way up and the rest.
-@@ -572,6 +575,7 @@ private:
+@@ -572,6 +577,10 @@ private:
      // machine). Written once on the main thread before the relay moves to its
      // dedicated thread, read from relay/libdatachannel threads afterwards.
      bool m_ClipboardEnabled = false;
 +    std::unique_ptr<ClipboardFilePaste> m_ClipboardFiles;
++    /// Guards m_ClipboardFiles: the files channel's thread, or the input path.
++    std::mutex m_ClipboardFilesMutex;
++    std::shared_ptr<rtc::DataChannel> m_FilesDc;
      /// See setRideOutLoss. Written once before the thread move, read on the
      /// relay thread afterwards.
      bool m_RideOutLoss = false;

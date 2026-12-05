@@ -7,7 +7,8 @@ final class FileClipboard {
   private static let maxBytes: Int64 = 256 * 1024 * 1024
   private static let maxFiles = 32
   private static let chunkSize = 24 * 1024
-  private static let window = 8
+  /// Trozos en vuelo antes de esperar la confirmacion (16 × 24 KB).
+  private static let window = 16
 
   private struct Entry {
     let name: String
@@ -22,14 +23,19 @@ final class FileClipboard {
   private var reply: (id: String, seq: Int, done: CheckedContinuation<Void, Error>, timeout: DispatchWorkItem)?
   private nonisolated static func error(_ message: String) -> EnlaceError { EnlaceError(code: "files", message: message) }
 
+  /// Solo mira los tipos (no pide permiso para pegar) antes de abrir el
+  /// contenido. Con texto copiado gana el texto, aunque venga con imagenes
+  /// (Notas, Safari): solo los archivos de Archivos van siempre como archivos.
   static func fileProviders(in pasteboard: UIPasteboard) -> [NSItemProvider] {
-    let knownTypes: [UTType] = [.fileURL, .image, .movie, .audio, .pdf, .archive]
-    guard seenFileType(pasteboard, types: knownTypes) || (!pasteboard.hasStrings && !pasteboard.hasURLs) else { return [] }
+    guard pasteboard.numberOfItems > 0 else { return [] }
+    let types = pasteboard.types.compactMap { UTType($0) }
+    let fileURL = types.contains { $0.conforms(to: .fileURL) }
+    if !fileURL {
+      guard !pasteboard.hasStrings else { return [] }
+      let fileLike: [UTType] = [.image, .audiovisualContent, .pdf, .archive, .data]
+      guard types.contains(where: { t in fileLike.contains { t.conforms(to: $0) } }) else { return [] }
+    }
     return pasteboard.itemProviders.filter { candidate(for: $0) != nil }
-  }
-
-  private static func seenFileType(_ pasteboard: UIPasteboard, types: [UTType]) -> Bool {
-    types.contains { pasteboard.contains(pasteboardTypes: [$0.identifier]) }
   }
 
   private static func candidate(for provider: NSItemProvider) -> Candidate? {
@@ -125,7 +131,9 @@ final class FileClipboard {
 
   func acknowledge(_ message: [String: Any]) {
     guard let reply, (message["id"] as? String) == reply.id else { return }
-    if message["error"] is String {
+    if message["code"] as? String == "forbidden" {
+      complete(Self.error("Esta sesión no tiene permiso para pegar archivos en el PC."))
+    } else if message["error"] is String {
       complete(Self.error("Windows no pudo guardar los archivos del portapapeles."))
     } else if (message["seq"] as? Int) == reply.seq {
       complete()

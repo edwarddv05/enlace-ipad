@@ -114,7 +114,11 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     hud.isHidden = true
     hud.capture = capture
     hud.onAction = { [weak self] in self?.act($0) }
-    status.onCancel = { [weak self] in self?.session.finish("user") }
+    status.onCancel = { [weak self] in
+      guard let self else { return }
+      // Ya termino y solo espera la confirmacion del cierre: esa sigue sola.
+      if self.session.ended { self.close("user", "") } else { self.session.finish("user") }
+    }
     renderer.onSize = { [weak self] s in
       self?.videoSize = s
       self?.view.setNeedsLayout()
@@ -210,7 +214,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private func updateStats() {
     let s = session.stats
     statsLabel.text =
-      "\(s.width)×\(s.height)  \(s.chroma444 ? "4:4:4" : "4:2:0")  \(s.fps) fps  \(String(format: "%.1f", s.mbps)) Mbps  \(s.rttMs) ms  perdidos \(s.lost)"
+      "\(s.width)×\(s.height)  \(s.chroma444 ? "4:4:4" : "4:2:0")  \(s.fps) fps  \(String(format: "%.1f", s.mbps)) Mbps  \(s.rttMs) ms\(s.path.isEmpty ? "" : " " + s.path)  perdidos \(s.lost)"
     if !statsLabel.isHidden { view.setNeedsLayout() }
   }
 
@@ -308,7 +312,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     fileTransfer = Task { [weak self, weak session = self.session] in
       defer { self?.fileTransfer = nil }
       do {
-        let count = try await clipboard.send(providers) { session?.sendFileClipboard($0) ?? false }
+        let count = try await clipboard.send(providers) { session?.transmitFile($0) ?? false }
         guard !Task.isCancelled, let self, self.session.open, !self.closed else { return }
         if UIApplication.shared.applicationState == .active {
           self.input.pasteFilesOnHost()
@@ -382,22 +386,6 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   }
 
   private var shortcutsDown = Set<Int>()
-  private var capsNotes: [String] = []
-  private var capsNoted = 0
-
-  /// Diagnostico en el registro del PC: de donde sale cada Bloq Mayus.
-  private func noteCaps(_ s: String) {
-    guard capsNoted < 12 else { return }
-    capsNoted += 1
-    capsNotes.append("[Enlace] bloq mayus: " + s)
-    guard capsNotes.count == 1 else { return }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-      guard let self else { return }
-      let lines = self.capsNotes
-      self.capsNotes = []
-      Task { await self.session.api.log(lines) }
-    }
-  }
 
   private func keyDown(_ u: Int, _ text: String, unmodified: String? = nil) {
     pendingDown.removeValue(forKey: u)?.cancel()
@@ -426,7 +414,6 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
       let u = k.keyCode.rawValue
       guard Keys.table[u] != nil else { continue }
       rest.remove(p)
-      if u == 0x39 && down { noteCaps("de iPadOS, ignorado (alphaShift=\(k.modifierFlags.contains(.alphaShift)))") }
       if down {
         uikitDown.insert(u)
         keyDown(u, k.characters, unmodified: k.charactersIgnoringModifiers)
@@ -442,10 +429,10 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     k.keyboardInput?.keyChangedHandler = { [weak self] _, _, code, down in
       guard let self, self.session.open, UIApplication.shared.applicationState == .active else { return }
       let u = code.rawValue
+      // Bloq Mayus solo cuenta por la tecla fisica: iPadOS inventa pulsaciones.
       if u == 0x39 {
-        guard down else { return }
-        self.input.toggleCaps()
-        return self.noteCaps("tecla fisica, \(self.input.caps ? "activado" : "desactivado")")
+        if down { self.input.toggleCaps() }
+        return
       }
       guard Keys.table[u] != nil else { return }
       if !down {

@@ -54,14 +54,24 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   private var pc: RTCPeerConnection?
   private var videoCh: RTCDataChannel?
   private var inputCh: RTCDataChannel?
+  /// Archivos pegados (id 6, negociado): su propio flujo SCTP, para que un
+  /// envio grande no retrase el mouse ni el teclado. Solo se usa si el PC lo
+  /// anuncia en clipboardcaps; si no, los archivos van por el de entrada.
+  private var filesCh: RTCDataChannel?
+  private var filesChannelAnnounced = false
   private var ws: URLSessionWebSocketTask?
+  /// El modo -tcp del PC ofrece UDP y TCP a la vez: ICE prueba los dos en la
+  /// misma conexion y se queda con UDP si llega. Sin reabrir la sesion ni
+  /// esperar a que UDP falle. Solo TCP descarta los candidatos UDP.
+  /// El segundo intento es un reintento por si la negociacion se corta.
   private var modes: [String] {
-    config.tcpOnly ? ["webrtc-dc-tcp"] : ["webrtc-dc-udp", "webrtc-dc-tcp"]
+    config.tcpOnly ? ["webrtc-dc-tcp"] : ["webrtc-dc-tcp", "webrtc-dc-udp"]
   }
   private var attempt = 0
   private var slot = -1
   private var started = false
-  private var ended = false
+  /// Terminada: puede faltar la respuesta del PC al cierre del escritorio.
+  private(set) var ended = false
   private var iceServers: [RTCIceServer] = []
   private var iceTimeout = 10.0
   private var iceConnected = false
@@ -236,13 +246,19 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     i.isNegotiated = true
     i.channelId = 2
     i.isOrdered = true
+    let fc = RTCDataChannelConfiguration()
+    fc.isNegotiated = true
+    fc.channelId = 6
+    fc.isOrdered = true
     audio = a
     factory = f
     pc = p
     videoCh = p.dataChannel(forLabel: "video", configuration: v)
     inputCh = p.dataChannel(forLabel: "input", configuration: i)
+    filesCh = p.dataChannel(forLabel: "files", configuration: fc)
     videoCh?.delegate = self
     inputCh?.delegate = self
+    filesCh?.delegate = self
   }
 
   /// La firma del PC se comprueba ANTES de aceptar nada de su oferta.
@@ -351,8 +367,11 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     ws = nil
     videoCh?.delegate = nil
     inputCh?.delegate = nil
+    filesCh?.delegate = nil
     videoCh = nil
     inputCh = nil
+    filesCh = nil
+    filesChannelAnnounced = false
     pc?.delegate = nil
     pc?.close()
     pc = nil
@@ -407,11 +426,19 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   // MARK: - Entrada
 
   func send(_ o: [String: Any]) {
-    _ = sendFileClipboard(o)
+    _ = transmit(o)
   }
 
-  func sendFileClipboard(_ o: [String: Any]) -> Bool {
-    guard let c = inputCh, c.readyState == .open, let d = try? JSONSerialization.data(withJSONObject: o) else { return false }
+  /// false = el canal de entrada no esta abierto o no admite mas datos.
+  func transmit(_ o: [String: Any]) -> Bool { transmit(o, on: inputCh) }
+
+  /// Los archivos del portapapeles: por su canal si el PC lo tiene.
+  func transmitFile(_ o: [String: Any]) -> Bool {
+    transmit(o, on: filesChannelAnnounced && filesCh?.readyState == .open ? filesCh : inputCh)
+  }
+
+  private func transmit(_ o: [String: Any], on channel: RTCDataChannel?) -> Bool {
+    guard let c = channel, c.readyState == .open, let d = try? JSONSerialization.data(withJSONObject: o) else { return false }
     return c.sendData(RTCDataBuffer(data: d, isBinary: false))
   }
 
@@ -481,7 +508,10 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       timers.append(t)
     }
     every(0.5) { [weak self] in self?.tick() }
-    every(2) { [weak self] in self?.ping() }
+    every(2) { [weak self] in
+      self?.ping()
+      self?.refreshPath()
+    }
     ping()
     onOpen?()
   }
@@ -532,7 +562,25 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     case "revoked": finish("revoked", "El PC retiro el acceso a este iPad.")
     case "session-ended", "host-ended": finish("host-ended", "El PC cerro la sesion.")
     case "host-lost": finish("lost", "El PC dejo de responder.")
+    case "clipboardcaps":
+      filesChannelAnnounced = (m["filesChannel"] as? Int) == 6
+      onMessage?(m)
     default: onMessage?(m)
+    }
+  }
+
+  /// UDP o TCP, segun el par de candidatos que eligio ICE.
+  private func refreshPath() {
+    guard let pc else { return }
+    pc.statistics { [weak self] r in
+      var path = ""
+      for (_, s) in r.statistics where s.type == "candidate-pair" {
+        guard (s.values["nominated"] as? NSNumber)?.boolValue == true, s.values["state"] as? String == "succeeded",
+          let id = s.values["localCandidateId"] as? String, let local = r.statistics[id]
+        else { continue }
+        path = (local.values["protocol"] as? String ?? "").uppercased()
+      }
+      DispatchQueue.main.async { self?.stats.path = path }
     }
   }
 
@@ -572,8 +620,10 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       video.async { self.chunk(d) }
     } else if let o = try? JSONSerialization.jsonObject(with: b.data) as? [String: Any] {
       DispatchQueue.main.async {
-        guard c === self.inputCh || c === self.videoCh else { return }
-        if (o["type"] as? String) == "fileclipboardack", c !== self.inputCh { return }
+        let isAck = (o["type"] as? String) == "fileclipboardack"
+        // El canal de archivos solo trae sus confirmaciones.
+        guard c === self.inputCh || c === self.videoCh || (isAck && c === self.filesCh) else { return }
+        if isAck, c === self.videoCh { return }
         self.hostSaid(o)
       }
     }

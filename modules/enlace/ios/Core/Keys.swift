@@ -85,6 +85,9 @@ enum Keys {
   }()
 
   static let ctrl = [0xe0, 0xe4], shift = [0xe1, 0xe5], alt = [0xe2, 0xe6], meta = [0xe3, 0xe7]
+  /// Tecla virtual que ninguna distribucion usa: separa la pulsacion y el
+  /// soltado de Win o Alt para que Windows no los tome por un toque.
+  static let maskVk = 0xe8
   static func isModifier(_ u: Int) -> Bool { (0xe0...0xe7).contains(u) }
 
   struct Typed: Equatable {
