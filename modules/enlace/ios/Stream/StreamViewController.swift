@@ -89,7 +89,6 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     session.attach(pip)
     pip.onNeedKey = { [weak self] in self?.session.requestKey() }
     pip.onActive = { [weak self] on in
-      self?.hud.floating = on
       if on { self?.releaseInput() }
       self?.refreshChrome()
     }
@@ -117,7 +116,6 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     view.addSubview(hud)
     statsLabel.isHidden = !options.stats
     hud.stats = options.stats
-    hud.floatingAvailable = pip.supported
     hud.isHidden = true
     hud.capture = capture
     hud.onAction = { [weak self] in self?.act($0) }
@@ -308,8 +306,6 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     case .secure: input.secureAttention()
     case .mic: toggleMic()
     case .camera: toggleCamera()
-    case .pip:
-      if pip.active { pip.stop() } else { floatAway() }
     case .paste:
       guard session.open else { return }
       input.pasteFromDevice()
@@ -347,17 +343,6 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     }
     return true
   }
-
-  // MARK: - Ventana flotante
-
-  private func floatAway() {
-    guard session.open else { return }
-    guard pip.supported else { return say("Este iPad no permite la ventana flotante.") }
-    if !hud.isHidden { toggleHud() }
-    pip.start()
-  }
-
-  @objc private func swipedUp() { floatAway() }
 
   // MARK: - Camara
 
@@ -661,13 +646,10 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     _ = pinch
 
     // La pantalla tactil no maneja el PC durante la transmision: ni clics, ni
-    // arrastres, ni rueda. Solo quedan los gestos de la app (tres dedos), que
+    // arrastres, ni rueda. Solo queda el toque de tres dedos del menu, que
     // no se envian al PC.
     let menu = add(UITapGestureRecognizer(target: self, action: #selector(menuTap)), direct)
     menu.numberOfTouchesRequired = 3
-    let up = add(UISwipeGestureRecognizer(target: self, action: #selector(swipedUp)), direct)
-    up.direction = .up
-    up.numberOfTouchesRequired = 3
   }
 
   func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith o: UIGestureRecognizer) -> Bool { false }
@@ -859,7 +841,7 @@ final class StatusView: UIView {
 
 /// El menu flotante: tres dedos o ⌃⌥M.
 final class Hud: UIView {
-  enum Action { case close, quit, smaller, bigger, keyboard, capture, mic, camera, pip, stats, paste, secure, key(Int) }
+  enum Action { case close, quit, smaller, bigger, keyboard, capture, mic, camera, stats, paste, secure, key(Int) }
   var onAction: ((Action) -> Void)?
   var capture = true { didSet { captureButton.isSelected = capture } }
   var mic = false {
@@ -876,11 +858,8 @@ final class Hud: UIView {
   }
   var keyboard = false { didSet { keyboardButton.isSelected = keyboard } }
   var stats = false { didSet { statsButton.isSelected = stats } }
-  var floating = false { didSet { floatingButton.isSelected = floating } }
-  var floatingAvailable = true { didSet { floatingButton.isEnabled = floatingAvailable } }
   var pasteAvailable = false { didSet { pasteButton.isEnabled = pasteAvailable } }
   private lazy var keyboardButton = make("keyboard", "Teclado", .keyboard, toggle: true)
-  private lazy var floatingButton = make("pip.enter", "Flotante", .pip, toggle: true)
   private lazy var statsButton = make("chart.bar", "Estadísticas", .stats, toggle: true)
   private lazy var pasteButton = small("Pegar del iPad", .paste)
   private lazy var micButton = make("mic.slash", "Micrófono", .mic, toggle: true)
@@ -907,7 +886,7 @@ final class Hud: UIView {
 
     let main = [
       make("chevron.up", "Ocultar", .close), make("minus.magnifyingglass", "Reducir escala", .smaller),
-      make("plus.magnifyingglass", "Aumentar escala", .bigger), keyboardButton, captureButton, micButton, cameraButton, floatingButton,
+      make("plus.magnifyingglass", "Aumentar escala", .bigger), keyboardButton, captureButton, micButton, cameraButton,
       statsButton, make("rectangle.portrait.and.arrow.right", "Salir", .quit),
     ]
     let keys: [(String, Action)] = [("Esc", .key(0x29))] + (1...12).map { ("F\($0)", .key(0x39 + $0)) }
@@ -918,7 +897,7 @@ final class Hud: UIView {
     groups = [main, keys.map { small($0.0, $0.1) }, extra.map { small($0.0, $0.1) } + [pasteButton]]
     pasteButton.isEnabled = pasteAvailable
 
-    hint.text = "Menú: toca con tres dedos o ⌃⌥M  ·  Ventana flotante: desliza tres dedos hacia arriba  ·  Escala: ⌃⌥↑ y ⌃⌥↓  ·  Esc: ⌘."
+    hint.text = "Menú: toca con tres dedos o ⌃⌥M  ·  Ventana flotante: sal de la app  ·Escala: ⌃⌥↑ y ⌃⌥↓  ·  Esc: ⌘."
     hint.font = .preferredFont(forTextStyle: .footnote)
     hint.adjustsFontForContentSizeCategory = true
     hint.textColor = .secondaryLabel

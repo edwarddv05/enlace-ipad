@@ -428,7 +428,7 @@ index 928e7d7..930694d 100644
  
      switch (read.kind) {
 diff --git a/backend/src/streaming/DataChannelRelay.cpp b/backend/src/streaming/DataChannelRelay.cpp
-index 426b2ad..2d8adc2 100644
+index 426b2ad..99f99a2 100644
 --- a/backend/src/streaming/DataChannelRelay.cpp
 +++ b/backend/src/streaming/DataChannelRelay.cpp
 @@ -17,8 +17,22 @@
@@ -454,7 +454,7 @@ index 426b2ad..2d8adc2 100644
  #include "InputActivity.h"
  #include "InputMessageCodec.h"
  #include "PacketMarking.h"
-@@ -59,6 +73,18 @@ extern "C" {
+@@ -59,6 +73,19 @@ extern "C" {
  #include <random>
  #include <cstring>
  
@@ -467,13 +467,14 @@ index 426b2ad..2d8adc2 100644
 +#endif
 +#include <windows.h>
 +#include <wtsapi32.h>
++#include <aclapi.h>
 +#include "EnlaceCamera.h"
 +#endif
 +
  // ============================================================================
  // HEVC VPS/SPS patching helpers
  // Chrome Windows HEVC decoder may produce a black frame from the initial
-@@ -470,6 +496,212 @@ static bool patchHevcKeyframe(QByteArray& data)
+@@ -470,6 +497,232 @@ static bool patchHevcKeyframe(QByteArray& data)
  
  // ============================================================================
  
@@ -524,6 +525,9 @@ index 426b2ad..2d8adc2 100644
 +        }
 +        directory = std::make_shared<QTemporaryDir>(root.filePath(QStringLiteral("files-XXXXXX")));
 +        if (!directory->isValid()) return false;
++#ifdef Q_OS_WIN
++        if (!inheritParentRights(directory->path())) return false;
++#endif
 +        QSet<QString> used;
 +        qint64 total = 0;
 +        for (const auto& value : entries) {
@@ -591,6 +595,23 @@ index 426b2ad..2d8adc2 100644
 +    bool complete() const { return current == files.size(); }
 +
 +private:
++#ifdef Q_OS_WIN
++    /// QTemporaryDir makes its directory for its owner alone. Made by a worker
++    /// that runs as SYSTEM (the MoonlightWeb host), the account that pastes
++    /// could not open it, and Explorer refused the paste. It takes its
++    /// parent's rights instead: that account reads, only SYSTEM and
++    /// Administrators write. The files made in it afterwards inherit them.
++    static bool inheritParentRights(const QString& path)
++    {
++        ACL empty;
++        if (!InitializeAcl(&empty, sizeof(empty), ACL_REVISION)) return false;
++        std::wstring native = QDir::toNativeSeparators(path).toStdWString();
++        return SetNamedSecurityInfoW(native.data(), SE_FILE_OBJECT,
++                                     DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
++                                     nullptr, nullptr, &empty, nullptr) == ERROR_SUCCESS;
++    }
++#endif
++
 +    void skipEmpty()
 +    {
 +        while (current < files.size() && files.at(current).size == 0) ++current;
@@ -686,7 +707,7 @@ index 426b2ad..2d8adc2 100644
  DataChannelRelay::DataChannelRelay(IMediaEngine* engine, QObject* parent)
      : RelayBase(parent)
      , m_Shim(engine)
-@@ -1401,13 +1633,39 @@ void DataChannelRelay::createDataChannels()
+@@ -1401,13 +1654,39 @@ void DataChannelRelay::createDataChannels()
              if (m_ClipboardEnabled) {
                  // Advertise clipboard sync, then push the current host
                  // clipboard once so copy-before-connect pastes locally.
@@ -728,7 +749,7 @@ index 426b2ad..2d8adc2 100644
              // Whether this host recreates WebHID devices: the page sends the
              // devices it was asked to from this answer.
              sendHidCaps();
-@@ -1454,6 +1712,91 @@ void DataChannelRelay::createDataChannels()
+@@ -1454,6 +1733,91 @@ void DataChannelRelay::createDataChannels()
          });
      }
  
@@ -820,7 +841,7 @@ index 426b2ad..2d8adc2 100644
      // --- HID DataChannel (the HID passthrough's input reports, plan P2) ---
      // Unordered and never retransmitted: each report carries the device's
      // whole state, so the next one repairs a loss, and the page sends an
-@@ -1949,6 +2292,10 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
+@@ -1949,6 +2313,10 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
      if (!InputMsg::allowed(type, m_InputPolicy)) return;
      // Somebody using the stream, for a booth's idle take-over (InputActivity).
      InputActivity::noteIfActivity(type);
@@ -831,7 +852,7 @@ index 426b2ad..2d8adc2 100644
  
      // A message the client stamped (the click → flag probe, the uplink bench)
      // is answered once handled, whatever its type: when it arrived, and, by the
-@@ -3257,6 +3604,15 @@ void DataChannelRelay::stop()
+@@ -3257,6 +3625,15 @@ void DataChannelRelay::stop()
  
      closeDc(m_InputDc, "input");
      closeDc(m_HidDc, "hid");
