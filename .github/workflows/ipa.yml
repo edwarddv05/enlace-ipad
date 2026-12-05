@@ -62,8 +62,10 @@ jobs:
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= COMPILER_INDEX_STORE_ENABLE=NO \
             -showBuildTimingSummary build > build.log 2>&1 || { grep -E "error:|fatal|BUILD FAILED" build.log | sort -u | head -60; tail -30 build.log; exit 1; }
           # Donde se fue el tiempo, y cuanto sirvio la cache.
-          sed -n '/Build Timing Summary/,$p' build.log | head -40
-          ccache -s
+          # awk lee el archivo entero: con head la tuberia se cortaba y,
+          # con pipefail, el paso fallaba tras una compilacion buena.
+          awk '/Build Timing Summary/{f=1} f && n++ < 40' build.log
+          ccache -s || true
           A=build/Build/Products/Release-iphoneos/Enlace.app; ls -d "$A"
           mkdir Payload && cp -R "$A" Payload/
           ls Payload/*.app Payload/*.app/Frameworks
