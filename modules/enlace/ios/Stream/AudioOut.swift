@@ -30,7 +30,14 @@ final class AudioOut: NSObject, RTCAudioDevice {
   private(set) var isRecording = false
   /// Abierto desde el menu. Cerrado no se captura nada ni se ve el indicador.
   var micOpen = false {
-    didSet { if micOpen != oldValue { q.async { self.restart() } } }
+    didSet {
+      if micOpen != oldValue {
+        q.async {
+          self.revivals = 0
+          self.restart()
+        }
+      }
+    }
   }
   private var converter: AVAudioConverter?
   /// Cuando arranco el motor: los avisos de cambio de configuracion que llegan
@@ -50,7 +57,7 @@ final class AudioOut: NSObject, RTCAudioDevice {
     q.async {
       let cat = AVAudioSession.sharedInstance().category.rawValue.replacingOccurrences(of: "AVAudioSessionCategory", with: "")
       let line = "abierto=\(self.micOpen) grabando=\(self.isRecording) reproduciendo=\(self.isPlaying) motor=\(self.engine?.isRunning ?? false) "
-        + "categoria=\(cat) \(self.micRoute) eco=\(self.micEcho ? "si" : "no") entrada=\(self.micFormat) cuadros=\(self.micFrames)"
+        + "categoria=\(cat) \(self.micRoute) eco=\(self.micEcho ? "si" : "no") entrada=\(self.micFormat) cuadros=\(self.micFrames) reanudado=\(self.revivals)"
         + (self.micIssue.isEmpty ? "" : " problema=\(self.micIssue)")
       let flowing = self.micFrames > 0
       DispatchQueue.main.async { done(flowing, line) }
@@ -70,12 +77,11 @@ final class AudioOut: NSObject, RTCAudioDevice {
         self?.q.async { self?.restart() }
       },
       c.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: nil) { [weak self] n in
-        // Auriculares conectados o quitados: el motor se para solo.
-        guard let self else { return }
-        self.q.async {
-          guard let e = n.object as? AVAudioEngine, e === self.engine, CACurrentMediaTime() - self.startedAt > 1 else { return }
-          self.restart()
-        }
+        // El motor se para solo: auriculares conectados o quitados, o la
+        // cancelacion de eco, que al activarse cambia la salida justo despues
+        // de arrancar (con el altavoz del iPad el microfono se quedaba mudo).
+        guard let self, let e = n.object as? AVAudioEngine else { return }
+        self.q.async { self.revive(e) }
       },
       c.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] n in
         // Con el microfono abierto, unos AirPods que se conectan o se van
@@ -150,6 +156,29 @@ final class AudioOut: NSObject, RTCAudioDevice {
     run()
   }
 
+  /// Veces que el motor se paro solo desde que se abrio o cerro el microfono:
+  /// un motor que no se mantiene no debe reiniciarse sin fin.
+  private var revivals = 0
+
+  /// El motor actual se paro solo: primero el mismo motor otra vez (lo normal
+  /// tras el cambio de la cancelacion de eco), y si no arranca, uno nuevo.
+  private func revive(_ e: AVAudioEngine) {
+    guard e === engine, isPlaying, !e.isRunning else { return }
+    // Un motor que llevaba rato bien (unos auriculares quitados): cuenta de cero.
+    if CACurrentMediaTime() - startedAt > 10 { revivals = 0 }
+    guard revivals < 5 else { return }
+    revivals += 1
+    do {
+      try e.start()
+      startedAt = CACurrentMediaTime()
+      return
+    } catch {
+      NSLog("[Enlace] audio reanudar: \(error)")
+      if capturing { micIssue = "el motor se paro: \(error.localizedDescription)" }
+    }
+    restart()
+  }
+
   private var capturing: Bool { micOpen && isRecording }
 
   private func run() {
@@ -216,6 +245,8 @@ final class AudioOut: NSObject, RTCAudioDevice {
       try e.start()
       engine = e
       startedAt = CACurrentMediaTime()
+      // Por si el aviso de que se paro no llega: se mira una vez mas.
+      q.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.revive(e) }
       return true
     } catch {
       NSLog("[Enlace] audio: \(error)")

@@ -1,3 +1,86 @@
+diff --git a/backend/native-host/CMakeLists.txt b/backend/native-host/CMakeLists.txt
+index 2fa6b3b..21f387e 100644
+--- a/backend/native-host/CMakeLists.txt
++++ b/backend/native-host/CMakeLists.txt
+@@ -149,6 +149,9 @@ if(WIN32)
+     target_link_libraries(mw-native-host PRIVATE dxgi d3d11 d3d12 d3dcompiler user32 gdi32 setupapi
+                                                  avrt ole32 oleaut32 runtimeobject mfuuid
+                                                  strmiids dwmapi wtsapi32 imm32
++                                                 # winmm: timeBeginPeriod, the
++                                                 # still-screen floor's 1 ms clock.
++                                                 winmm
+                                                  # mmdevapi: ActivateAudioInterfaceAsync, the
+                                                  # focused-app loopback (AppAudioCapture).
+                                                  mmdevapi)
+diff --git a/backend/native-host/src/platform/linux/LinuxSession.cpp b/backend/native-host/src/platform/linux/LinuxSession.cpp
+index 65eb067..8251028 100644
+--- a/backend/native-host/src/platform/linux/LinuxSession.cpp
++++ b/backend/native-host/src/platform/linux/LinuxSession.cpp
+@@ -2619,8 +2619,15 @@ private:
+             if (!refineSoon && !refineDone) closeBurst("window closed");
+ 
+             const int64_t idleIntervalUs = floorIntervalUs();
+-            const int idleTimeoutMs = static_cast<int>(idleIntervalUs / 1000) < kAcquireTimeoutMs
+-                                          ? static_cast<int>(idleIntervalUs / 1000)
++            // Until the floor's next tick, counted from the last picture sent
++            // and rounded UP. Cut down to whole milliseconds instead, a 60 fps
++            // floor (16.7 ms) woke at 16, found the tick not yet due and slept
++            // another 16: a still screen went out at 30 fps whatever the client
++            // asked for.
++            const int64_t floorDueUs = lastSentUs + idleIntervalUs - steadyNowUs();
++            const int64_t floorDueMs = floorDueUs <= 0 ? 0 : (floorDueUs + 999) / 1000;
++            const int idleTimeoutMs = floorDueMs < kAcquireTimeoutMs
++                                          ? static_cast<int>(floorDueMs)
+                                           : kAcquireTimeoutMs;
+             const int timeoutMs = refineSoon ? refineTimeoutMs : idleTimeoutMs;
+ 
+diff --git a/backend/native-host/src/platform/windows/WindowsSession.cpp b/backend/native-host/src/platform/windows/WindowsSession.cpp
+index 51698c2..d2e6d3a 100644
+--- a/backend/native-host/src/platform/windows/WindowsSession.cpp
++++ b/backend/native-host/src/platform/windows/WindowsSession.cpp
+@@ -57,6 +57,8 @@
+ #include <windows.h>
+ // AvSetMmThreadCharacteristicsW: the capture loop runs as an MMCSS "Games" task.
+ #include <avrt.h>
++// timeBeginPeriod: the acquire timeout is the still-screen floor's clock.
++#include <timeapi.h>
+ // DwmGetCompositionTimingInfo, for the click trace (clicktrace=1) only.
+ #include <dwmapi.h>
+ 
+@@ -2343,6 +2345,15 @@ private:
+         // stop() promptly, long enough that an idle desktop costs nothing.
+         constexpr int kAcquireTimeoutMs = 100;
+ 
++        // The acquire timeout is also the still-screen floor's clock, and at
++        // Windows' default 15.6 ms tick a 17 ms wait comes back after 31: a
++        // 60 fps floor would still go out at 30. One millisecond for as long
++        // as the stream runs.
++        timeBeginPeriod(1);
++        struct EndTimerPeriod {
++            ~EndTimerPeriod() { timeEndPeriod(1); }
++        } endTimerPeriod;
++
+         // How long a perfectly still desktop may go without sending anything,
+         // when the client has asked for nothing in particular.
+         //
+@@ -2944,8 +2955,15 @@ private:
+             // wait — a client that asked for nothing still sleeps the full
+             // 100 ms on an idle desktop.
+             const int64_t idleIntervalUs = floorIntervalUs();
+-            const int idleTimeoutMs = static_cast<int>(idleIntervalUs / 1000) < kAcquireTimeoutMs
+-                                          ? static_cast<int>(idleIntervalUs / 1000)
++            // Until the floor's next tick, counted from the last picture sent
++            // and rounded UP. Cut down to whole milliseconds instead, a 60 fps
++            // floor (16.7 ms) woke at 16, found the tick not yet due and slept
++            // another 16: a still screen went out at 30 fps whatever the client
++            // asked for.
++            const int64_t floorDueUs = lastSentUs + idleIntervalUs - steadyNowUs();
++            const int64_t floorDueMs = floorDueUs <= 0 ? 0 : (floorDueUs + 999) / 1000;
++            const int idleTimeoutMs = floorDueMs < kAcquireTimeoutMs
++                                          ? static_cast<int>(floorDueMs)
+                                           : kAcquireTimeoutMs;
+             // A picture held for the decode credit or the link is looked at
+             // every millisecond: it goes the moment the credit is back.
 diff --git a/backend/src/common/PrivilegedPlace.cpp b/backend/src/common/PrivilegedPlace.cpp
 index ef113e3..5d0f426 100644
 --- a/backend/src/common/PrivilegedPlace.cpp
