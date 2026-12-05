@@ -43,3 +43,6 @@ yarn-error.*
 # descargado por scripts/webrtc.sh
 modules/enlace/ios/Frameworks/
 .claude/
+
+# Registros de los scripts de Windows
+windows/*.log

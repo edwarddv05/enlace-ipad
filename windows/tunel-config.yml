@@ -1,0 +1,15 @@
+# Enlace: el PC por internet, solo para la app del iPad.
+# Las rutas que usa Enlace llegan a MoonlightWeb; el visor web y todo lo
+# demas (panel, /api/admin, /ws/control) responden 404.
+tunnel: a99e6241-995c-4de2-92da-abd695666c24
+credentials-file: C:\ProgramData\EnlaceTunel\a99e6241-995c-4de2-92da-abd695666c24.json
+logfile: C:\ProgramData\EnlaceTunel\cloudflared.log
+loglevel: info
+no-autoupdate: true
+ingress:
+  - hostname: enlace.yuleisiyelder.com
+    path: '^/(api/auth/validate|api/hosts(/[^/]+(/(apps|launch-proof|start|quit))?)?|api/logs/client|ws[0-9]{0,3}(/stream)?)$'
+    service: https://127.0.0.1:443
+    originRequest:
+      noTLSVerify: true
+  - service: http_status:404
