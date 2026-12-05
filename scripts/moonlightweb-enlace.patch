@@ -1,0 +1,950 @@
+diff --git a/backend/src/common/PrivilegedPlace.cpp b/backend/src/common/PrivilegedPlace.cpp
+index ef113e3..5d0f426 100644
+--- a/backend/src/common/PrivilegedPlace.cpp
++++ b/backend/src/common/PrivilegedPlace.cpp
+@@ -670,7 +670,7 @@ bool ensureLocked(const QString& path, win::Dir kind, const QString& readerSid,
+ }
+ 
+ /// host-data\logs\<sid>, checked or made with each directory above it.
+-QString privilegedLogDir(const QString& readerSid)
++QString privilegedLogDir(const QString& readerSid, const QString& leaf = QStringLiteral("logs"))
+ {
+     QString sid = currentUserSid();
+     if (!readerSid.isEmpty()) {
+@@ -692,7 +692,7 @@ QString privilegedLogDir(const QString& readerSid)
+     if (base.isEmpty()) return {};
+     const QStringList trusted = trustedSids();
+     const QString hostData = hostDataUnder(base);
+-    const QString logs = hostData + QStringLiteral("\\logs");
++    const QString logs = hostData + QLatin1Char('\\') + leaf;
+     const QString mine = logs + QLatin1Char('\\') + sid;
+     if (!ensureLocked(hostData, win::Dir::HostData, {}, trusted) ||
+         !ensureLocked(logs, win::Dir::HostData, {}, trusted) ||
+@@ -1044,6 +1044,16 @@ QString logDir(const QString& readerSid)
+ #endif
+ }
+ 
++QString fileClipboardDir(const QString& readerSid)
++{
++#ifdef Q_OS_WIN
++    if (isPrivileged())
++        return readerSid.isEmpty() ? QString() : privilegedLogDir(readerSid, QStringLiteral("enlace-clipboard"));
++#endif
++    Q_UNUSED(readerSid);
++    return userDataDir() + QStringLiteral("/enlace-clipboard");
++}
++
+ QString crashDir()
+ {
+     if (!isPrivileged()) {
+diff --git a/backend/src/common/PrivilegedPlace.h b/backend/src/common/PrivilegedPlace.h
+index d7127d5..9a4a2e8 100644
+--- a/backend/src/common/PrivilegedPlace.h
++++ b/backend/src/common/PrivilegedPlace.h
+@@ -61,6 +61,9 @@ bool isPrivileged();
+ /// used otherwise. Empty result: no place could be had (said on stderr).
+ QString logDir(const QString& readerSid = QString());
+ 
++/// Storage for clipboard files, readable by the Windows account that pastes them.
++QString fileClipboardDir(const QString& readerSid);
++
+ /// The directory this process writes its crash dumps to, made if missing.
+ /// Empty: no place could be had.
+ QString crashDir();
+diff --git a/backend/src/streaming/ClipboardBridge.cpp b/backend/src/streaming/ClipboardBridge.cpp
+index 928e7d7..930694d 100644
+--- a/backend/src/streaming/ClipboardBridge.cpp
++++ b/backend/src/streaming/ClipboardBridge.cpp
+@@ -29,6 +29,7 @@
+ #include <QNetworkInterface>
+ #include <QPointer>
+ #include <QTimer>
++#include <QUrl>
+ #include <QtDebug>
+ 
+ #ifdef Q_OS_WIN
+@@ -166,7 +167,13 @@ void ClipboardBridge::relaySettledCopy()
+     const ClipboardSensitivity::HostCopyRead read = ClipboardSensitivity::readHostCopy({
+         &clipboardSequence,
+         [clipboard]() { return clipboard->mimeData(); },
+-        [clipboard]() { return clipboard->text(); },
++        [clipboard]() {
++            if (const QMimeData* data = clipboard->mimeData(); data && data->hasUrls()) {
++                for (const auto& url : data->urls())
++                    if (url.isLocalFile()) return QString();
++            }
++            return clipboard->text();
++        },
+     });
+ 
+     switch (read.kind) {
+diff --git a/backend/src/streaming/DataChannelRelay.cpp b/backend/src/streaming/DataChannelRelay.cpp
+index 426b2ad..2d8adc2 100644
+--- a/backend/src/streaming/DataChannelRelay.cpp
++++ b/backend/src/streaming/DataChannelRelay.cpp
+@@ -17,8 +17,22 @@
+ 
+ #include "DataChannelRelay.h"
+ #include "common/PrivilegedPlace.h"
++#include "common/OwnerAccount.h"
+ #include "AudioPathLog.h"
+ #include "ClipboardBridge.h"
++
++#include <QClipboard>
++#include <QDir>
++#include <QFile>
++#include <QFileInfo>
++#include <QGuiApplication>
++#include <QJsonArray>
++#include <QMimeData>
++#include <QRegularExpression>
++#include <QSet>
++#include <QTemporaryDir>
++#include <QUrl>
++#include <QtEndian>
+ #include "InputActivity.h"
+ #include "InputMessageCodec.h"
+ #include "PacketMarking.h"
+@@ -59,6 +73,18 @@ extern "C" {
+ #include <random>
+ #include <cstring>
+ 
++#ifdef Q_OS_WIN
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#include <wtsapi32.h>
++#include "EnlaceCamera.h"
++#endif
++
+ // ============================================================================
+ // HEVC VPS/SPS patching helpers
+ // Chrome Windows HEVC decoder may produce a black frame from the initial
+@@ -470,6 +496,212 @@ static bool patchHevcKeyframe(QByteArray& data)
+ 
+ // ============================================================================
+ 
++class ClipboardFilePaste
++{
++public:
++    static constexpr qint64 MaxBytes = 256 * 1024 * 1024;
++    static constexpr int MaxFiles = 32;
++    static constexpr int Chunk = 24 * 1024;
++
++    QString id;
++    int sequence = 0;
++    int current = 0;
++    qint64 written = 0;
++    struct File {
++        QString path;
++        qint64 size;
++    };
++    QList<File> files;
++    QList<QUrl> urls;
++    std::shared_ptr<QTemporaryDir> directory;
++    QFile output;
++
++    bool prepare(const QJsonArray& entries)
++    {
++        if (entries.isEmpty() || entries.size() > MaxFiles) return false;
++        QString reader;
++#ifdef Q_OS_WIN
++        if (mw::place::isPrivileged()) {
++            DWORD session;
++            HANDLE user = nullptr;
++            if (ProcessIdToSessionId(GetCurrentProcessId(), &session) && WTSQueryUserToken(session, &user)) {
++                reader = mw::owneraccount::accountOf(user);
++                CloseHandle(user);
++            } else {
++                reader = mw::owneraccount::accountOfProcess(GetCurrentProcessId());
++            }
++            if (reader.isEmpty() || mw::owneraccount::isServiceAccount(reader)) return false;
++        }
++#endif
++        const QString cache = mw::place::fileClipboardDir(reader);
++        if (cache.isEmpty()) return false;
++        QDir root(cache);
++        if (!QDir().mkpath(root.absolutePath())) return false;
++        const auto expiry = QDateTime::currentDateTime().addDays(-7);
++        for (const QFileInfo& dir : root.entryInfoList({QStringLiteral("files-*")}, QDir::Dirs | QDir::NoSymLinks)) {
++            if (dir.lastModified() < expiry) QDir(dir.absoluteFilePath()).removeRecursively();
++        }
++        directory = std::make_shared<QTemporaryDir>(root.filePath(QStringLiteral("files-XXXXXX")));
++        if (!directory->isValid()) return false;
++        QSet<QString> used;
++        qint64 total = 0;
++        for (const auto& value : entries) {
++            const QJsonObject entry = value.toObject();
++            const qint64 size = entry.value(QStringLiteral("size")).toInteger(-1);
++            QString name = entry.value(QStringLiteral("name")).toString().trimmed().left(120);
++            if (size < 0 || size > MaxBytes - total || name.isEmpty()) return false;
++            total += size;
++            for (QChar& ch : name) {
++                if (ch.unicode() < 32 || QStringLiteral("<>:\"/\\|?*").contains(ch)) ch = QLatin1Char('_');
++            }
++            while (name.endsWith(QLatin1Char('.')) || name.endsWith(QLatin1Char(' '))) name.chop(1);
++            if (name.isEmpty()) name = QStringLiteral("Archivo");
++            const QString device = name.section(QLatin1Char('.'), 0, 0).trimmed();
++            static const QRegularExpression reserved(QStringLiteral("^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])$"),
++                                                     QRegularExpression::CaseInsensitiveOption);
++            if (reserved.match(device).hasMatch()) name.prepend(QLatin1Char('_'));
++            QString unique = name;
++            const int suffixStart = name.lastIndexOf(QLatin1Char('.'));
++            for (int i = 2; used.contains(unique.toCaseFolded()); ++i) {
++                const QString suffix = suffixStart > 0 ? name.mid(suffixStart) : QString();
++                const QString base = suffixStart > 0 ? name.left(suffixStart) : name;
++                unique = QStringLiteral("%1 (%2)%3").arg(base).arg(i).arg(suffix);
++            }
++            used.insert(unique.toCaseFolded());
++            const QString path = QDir(directory->path()).filePath(unique);
++            QFile file(path);
++            if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) return false;
++            files.push_back({path, size});
++            urls.push_back(QUrl::fromLocalFile(path));
++        }
++        skipEmpty();
++        return true;
++    }
++
++    bool append(const QJsonValue& value)
++    {
++        const QString encoded = value.toString();
++        if (encoded.isEmpty() || encoded.size() > 4 * ((Chunk + 2) / 3)) return false;
++        const auto decoded = QByteArray::fromBase64Encoding(encoded.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
++        if (!decoded || decoded.decoded.isEmpty() || decoded.decoded.size() > Chunk) return false;
++        const QByteArray& data = decoded.decoded;
++        for (qsizetype offset = 0; offset < data.size();) {
++            if (current >= files.size()) return false;
++            const File& file = files.at(current);
++            if (!output.isOpen()) {
++                output.setFileName(file.path);
++                if (!output.open(QIODevice::WriteOnly | QIODevice::Append)) return false;
++            }
++            const qint64 count = qMin<qint64>(file.size - written, data.size() - offset);
++            if (output.write(data.constData() + offset, count) != count) return false;
++            offset += count;
++            written += count;
++            if (written == file.size) {
++                if (!output.flush()) return false;
++                output.close();
++                written = 0;
++                ++current;
++                skipEmpty();
++            }
++        }
++        return true;
++    }
++
++    bool complete() const { return current == files.size(); }
++
++private:
++    void skipEmpty()
++    {
++        while (current < files.size() && files.at(current).size == 0) ++current;
++    }
++};
++
++static void sendFilePasteAck(const std::shared_ptr<rtc::DataChannel>& channel, const QString& id, int seq,
++                             const QString& error = {}, const QString& code = {})
++{
++    if (!channel || !channel->isOpen()) return;
++    QJsonObject message{{QStringLiteral("type"), QStringLiteral("fileclipboardack")},
++                        {QStringLiteral("id"), id}, {QStringLiteral("seq"), seq}};
++    if (!error.isEmpty()) message.insert(QStringLiteral("error"), error);
++    if (!code.isEmpty()) message.insert(QStringLiteral("code"), code);
++    try {
++        channel->send(QJsonDocument(message).toJson(QJsonDocument::Compact).toStdString());
++    } catch (const std::exception&) {}
++}
++
++// @p reply: the channel the message came on (the files channel, or the input
++// channel of a client from before it). @p allowed: the clipboard is on and the
++// session unrestricted, read by the caller where the policy may be read.
++void DataChannelRelay::onClipboardFileMessage(const QJsonObject& msg,
++                                              const std::shared_ptr<rtc::DataChannel>& reply,
++                                              bool allowed)
++{
++#ifdef Q_OS_WIN
++    const QString operation = msg.value(QStringLiteral("op")).toString();
++    const QString id = msg.value(QStringLiteral("id")).toString();
++    const int seq = msg.value(QStringLiteral("seq")).toInt(-1);
++    static const QRegularExpression token(QStringLiteral("^[0-9a-f]{32}$"));
++    if (seq < 0 || !token.match(id).hasMatch()) return;
++    std::lock_guard<std::mutex> lk(m_ClipboardFilesMutex);
++    // Said at once: without an answer the client would wait for its timeout.
++    if (!allowed) {
++        m_ClipboardFiles.reset();
++        if (operation != QLatin1String("cancel"))
++            sendFilePasteAck(reply, id, seq, QStringLiteral("This session may not paste files on this PC."),
++                             QStringLiteral("forbidden"));
++        return;
++    }
++    auto fail = [this, &reply, &id, seq](const QString& error) {
++        m_ClipboardFiles.reset();
++        sendFilePasteAck(reply, id, seq, error);
++    };
++    if (operation == QLatin1String("begin") && seq == 0) {
++        m_ClipboardFiles = std::make_unique<ClipboardFilePaste>();
++        m_ClipboardFiles->id = id;
++        if (!m_ClipboardFiles->prepare(msg.value(QStringLiteral("files")).toArray()))
++            return fail(QStringLiteral("Windows could not prepare the files (32 files, 256 MB per paste)."));
++        return sendFilePasteAck(reply, id, seq);
++    }
++    if (!m_ClipboardFiles || m_ClipboardFiles->id != id) return;
++    if (operation == QLatin1String("cancel")) {
++        m_ClipboardFiles.reset();
++        return;
++    }
++    if (seq != ++m_ClipboardFiles->sequence)
++        return fail(QStringLiteral("The file transfer was interrupted."));
++    if (operation == QLatin1String("chunk")) {
++        if (!m_ClipboardFiles->append(msg.value(QStringLiteral("data"))))
++            return fail(QStringLiteral("Windows could not save the received data."));
++        if (msg.value(QStringLiteral("reply")).toBool()) sendFilePasteAck(reply, id, seq);
++        return;
++    }
++    if (operation != QLatin1String("finish") || !m_ClipboardFiles->complete())
++        return fail(QStringLiteral("The file transfer is incomplete."));
++
++    const auto directory = m_ClipboardFiles->directory;
++    const auto urls = m_ClipboardFiles->urls;
++    m_ClipboardFiles.reset();
++    const std::weak_ptr<rtc::DataChannel> channel = reply;
++    QMetaObject::invokeMethod(ClipboardBridge::instance(), [directory, urls, channel, id, seq]() {
++        const auto dc = channel.lock();
++        if (!dc || !dc->isOpen()) return;
++        auto* mime = new QMimeData;
++        mime->setText(QString());
++        mime->setUrls(urls);
++        quint32 copy = qToLittleEndian<quint32>(1);
++        mime->setData(QStringLiteral("application/x-qt-windows-mime;value=\"Preferred DropEffect\""),
++                      QByteArray(reinterpret_cast<const char*>(&copy), sizeof(copy)));
++        QGuiApplication::clipboard()->setMimeData(mime);
++        directory->setAutoRemove(false);
++        sendFilePasteAck(dc, id, seq);
++    }, Qt::QueuedConnection);
++#else
++    Q_UNUSED(msg);
++    Q_UNUSED(reply);
++    Q_UNUSED(allowed);
++#endif
++}
++
+ DataChannelRelay::DataChannelRelay(IMediaEngine* engine, QObject* parent)
+     : RelayBase(parent)
+     , m_Shim(engine)
+@@ -1401,13 +1633,39 @@ void DataChannelRelay::createDataChannels()
+             if (m_ClipboardEnabled) {
+                 // Advertise clipboard sync, then push the current host
+                 // clipboard once so copy-before-connect pastes locally.
+-                static const char kCaps[] = "{\"type\":\"clipboardcaps\",\"available\":true}";
++                // Files (Windows): only to a session that may paste them, and
++                // on their own channel, so they never queue ahead of input.
++                QJsonObject caps{{QStringLiteral("type"), QStringLiteral("clipboardcaps")},
++                                 {QStringLiteral("available"), true}};
++#ifdef Q_OS_WIN
++                if (m_InputPolicy.unrestricted()) {
++                    caps.insert(QStringLiteral("files"), true);
++                    if (m_FilesDc) caps.insert(QStringLiteral("filesChannel"), kFilesChannelId);
++                }
++#endif
+                 try {
+-                    m_InputDc->send(std::string(kCaps));
++                    m_InputDc->send(QJsonDocument(caps).toJson(QJsonDocument::Compact).toStdString());
+                 } catch (const std::exception&) {}
+                 ClipboardBridge::instance()->requestAnnounce();
+             }
+ 
++#ifdef Q_OS_WIN
++            // Enlace: whether the iPad's camera can be this PC's webcam.
++            if (m_CameraDc) {
++                const bool obs = enlace::ObsCameraQueue::installed();
++                QJsonObject cam{{QStringLiteral("type"), QStringLiteral("cameracaps")},
++                                {QStringLiteral("available"), obs},
++                                {QStringLiteral("channel"), kCameraChannelId},
++                                {QStringLiteral("device"), QStringLiteral("OBS Virtual Camera")}};
++                if (!obs)
++                    cam.insert(QStringLiteral("why"),
++                               QStringLiteral("Instala OBS Studio en el PC: su cámara virtual es la que ven las apps."));
++                try {
++                    m_InputDc->send(QJsonDocument(cam).toJson(QJsonDocument::Compact).toStdString());
++                } catch (const std::exception&) {}
++            }
++#endif
++
+             // Whether this host recreates WebHID devices: the page sends the
+             // devices it was asked to from this answer.
+             sendHidCaps();
+@@ -1454,6 +1712,91 @@ void DataChannelRelay::createDataChannels()
+         });
+     }
+ 
++    // --- Files DataChannel (Enlace: files pasted from the iPad, Windows) ---
++    // Ordered and reliable like input, but a stream of its own: a paste of
++    // many MB is chunked here, and SCTP's per-stream scheduling lets the input
++    // channel's messages go between its chunks instead of behind them.
++    // Negotiated, so it adds nothing to the offer; advertised in clipboardcaps.
++#ifdef Q_OS_WIN
++    if (m_ClipboardEnabled) {
++        rtc::DataChannelInit filesConfig;
++        filesConfig.negotiated = true;
++        filesConfig.id = kFilesChannelId;
++        m_FilesDc = m_Pc->createDataChannel("files", filesConfig);
++        if (m_FilesDc) {
++            // Its own pointer, not the member: stop() resets that one on the relay thread.
++            const std::weak_ptr<rtc::DataChannel> weak = m_FilesDc;
++            m_FilesDc->onMessage([this, weak](const std::variant<rtc::binary, rtc::string>& msg) {
++                if (!std::holds_alternative<rtc::string>(msg) || m_Stopping.load()) return;
++                const auto dc = weak.lock();
++                if (!dc) return;
++                const QJsonObject o =
++                    QJsonDocument::fromJson(QByteArray::fromStdString(std::get<rtc::string>(msg))).object();
++                if (o.value(QStringLiteral("type")).toString() != QLatin1String("fileclipboard")) return;
++                bool allowed;
++                {
++                    std::lock_guard<std::mutex> lk(m_InputMutex);
++                    allowed = m_ClipboardEnabled && m_InputPolicy.unrestricted();
++                }
++                // The file writes run outside the input lock: input never waits on them.
++                onClipboardFileMessage(o, dc, allowed);
++            });
++        }
++    }
++#endif
++
++    // --- Camera DataChannel (Enlace: the iPad's camera as this PC's webcam) ---
++    // One JPEG picture per message, unordered and given up after 150 ms: a
++    // late picture is worth less than the next one. Only when the streamed
++    // host is this PC (the camera is this PC's) and for an unrestricted session.
++#ifdef Q_OS_WIN
++    if (m_ClipboardEnabled && m_InputPolicy.unrestricted()) {
++        rtc::DataChannelInit cameraConfig;
++        cameraConfig.negotiated = true;
++        cameraConfig.id = kCameraChannelId;
++        cameraConfig.reliability.unordered = true;
++        cameraConfig.reliability.maxPacketLifeTime = std::chrono::milliseconds(150);
++        m_CameraDc = m_Pc->createDataChannel("camera", cameraConfig);
++        if (m_CameraDc) {
++            const std::weak_ptr<rtc::DataChannel> input = m_InputDc;
++            m_CameraDc->onMessage([this, input](const std::variant<rtc::binary, rtc::string>& msg) {
++                if (m_Stopping.load()) return;
++                std::lock_guard<std::mutex> lk(m_CameraMutex);
++                if (const auto* text = std::get_if<rtc::string>(&msg)) {
++                    // {"type":"camera","on":false}: the iPad closed its camera.
++                    const QJsonObject o = QJsonDocument::fromJson(QByteArray::fromStdString(*text)).object();
++                    if (o.value(QStringLiteral("type")).toString() == QLatin1String("camera") &&
++                        !o.value(QStringLiteral("on")).toBool(true) && m_Camera) {
++                        m_Camera->off();
++                        qInfo() << "[Camera] the iPad closed its camera";
++                    }
++                    return;
++                }
++                const auto& b = std::get<rtc::binary>(msg);
++                if (b.empty()) return;
++                if (!m_Camera) {
++                    qInfo() << "[Camera] first picture from the iPad," << b.size() << "bytes";
++                    m_Camera = std::make_unique<enlace::IpadCamera>([input](const std::string& why) {
++                        if (why.empty())
++                            qInfo() << "[Camera] writing into OBS Virtual Camera";
++                        else
++                            qWarning() << "[Camera] not shown:" << QString::fromStdString(why);
++                        const auto dc = input.lock();
++                        if (!dc) return;
++                        QJsonObject st{{QStringLiteral("type"), QStringLiteral("camerastatus")},
++                                       {QStringLiteral("ok"), why.empty()}};
++                        if (!why.empty()) st.insert(QStringLiteral("why"), QString::fromStdString(why));
++                        try {
++                            dc->send(QJsonDocument(st).toJson(QJsonDocument::Compact).toStdString());
++                        } catch (const std::exception&) {}
++                    });
++                }
++                m_Camera->push(reinterpret_cast<const uint8_t*>(b.data()), b.size());
++            });
++        }
++    }
++#endif
++
+     // --- HID DataChannel (the HID passthrough's input reports, plan P2) ---
+     // Unordered and never retransmitted: each report carries the device's
+     // whole state, so the next one repairs a loss, and the page sends an
+@@ -1949,6 +2292,10 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
+     if (!InputMsg::allowed(type, m_InputPolicy)) return;
+     // Somebody using the stream, for a booth's idle take-over (InputActivity).
+     InputActivity::noteIfActivity(type);
++    if (type == QLatin1String("fileclipboard")) {
++        onClipboardFileMessage(msg, m_InputDc, m_ClipboardEnabled && m_InputPolicy.unrestricted());
++        return;
++    }
+ 
+     // A message the client stamped (the click → flag probe, the uplink bench)
+     // is answered once handled, whatever its type: when it arrived, and, by the
+@@ -3257,6 +3604,15 @@ void DataChannelRelay::stop()
+ 
+     closeDc(m_InputDc, "input");
+     closeDc(m_HidDc, "hid");
++    closeDc(m_FilesDc, "files");
++#ifdef Q_OS_WIN
++    closeDc(m_CameraDc, "camera");
++    {
++        // Joins the camera's thread: the apps fall back to OBS's placeholder.
++        std::lock_guard<std::mutex> lk(m_CameraMutex);
++        m_Camera.reset();
++    }
++#endif
+ 
+     // The bench's Ultra stream: its channel closed first, so a send blocked on
+     // it returns, then its sender joined. What the queue threw away is the
+diff --git a/backend/src/streaming/DataChannelRelay.h b/backend/src/streaming/DataChannelRelay.h
+index ebd81e0..da6d3df 100644
+--- a/backend/src/streaming/DataChannelRelay.h
++++ b/backend/src/streaming/DataChannelRelay.h
+@@ -88,6 +88,11 @@ class SctpFlood;
+ //   relay-side state that path reads (the input policy, the DC pointer) is
+ //   guarded by m_InputMutex, which stop() also takes once to let a message
+ //   in flight finish before the engine goes away.
++class ClipboardFilePaste;
++#ifdef Q_OS_WIN
++namespace enlace { class IpadCamera; }
++#endif
++
+ class DataChannelRelay : public RelayBase
+ {
+     Q_OBJECT
+@@ -243,6 +248,11 @@ private:
+     // @p recvUs: the host's steady clock (µs) when the message came off the
+     // channel; 0 for "now". Echoed to the client for a stamped message.
+     void onInputMessage(const std::string& message, int64_t recvUs = 0);
++    void onClipboardFileMessage(const QJsonObject& msg, const std::shared_ptr<rtc::DataChannel>& reply, bool allowed);
++    /// Enlace's files channel (negotiated): ids 0, 2, 3, 4 and 5 are taken.
++    static constexpr int kFilesChannelId = 6;
++    /// Enlace: the iPad's camera, JPEG pictures for OBS's virtual camera (Windows).
++    static constexpr int kCameraChannelId = 7;
+     // The reply to an input message that carried a `stamp` (T7 of the radios
+     // plan): when it arrived and when its handling ended, on the host's
+     // steady clock, so the client can split a click into its way up and the rest.
+@@ -572,6 +582,17 @@ private:
+     // machine). Written once on the main thread before the relay moves to its
+     // dedicated thread, read from relay/libdatachannel threads afterwards.
+     bool m_ClipboardEnabled = false;
++    std::unique_ptr<ClipboardFilePaste> m_ClipboardFiles;
++    /// Guards m_ClipboardFiles: the files channel's thread, or the input path.
++    std::mutex m_ClipboardFilesMutex;
++    std::shared_ptr<rtc::DataChannel> m_FilesDc;
++    /// The iPad's camera (Windows): its channel, and the writer into OBS's
++    /// virtual camera, made at the first picture. m_CameraMutex guards m_Camera.
++#ifdef Q_OS_WIN
++    std::shared_ptr<rtc::DataChannel> m_CameraDc;
++    std::unique_ptr<enlace::IpadCamera> m_Camera;
++    std::mutex m_CameraMutex;
++#endif
+     /// See setRideOutLoss. Written once before the thread move, read on the
+     /// relay thread afterwards.
+     bool m_RideOutLoss = false;
+diff --git a/backend/src/streaming/EnlaceCamera.h b/backend/src/streaming/EnlaceCamera.h
+new file mode 100644
+index 0000000..bc1ef51
+--- /dev/null
++++ b/backend/src/streaming/EnlaceCamera.h
+@@ -0,0 +1,398 @@
++/*
++ * Enlace: the iPad's camera as this PC's webcam.
++ *
++ * The iPad sends JPEG pictures on a data channel of their own. They are
++ * written, as NV12, into the shared memory OBS Studio's virtual camera reads
++ * ("OBSVirtualCamVideo", plugins/win-dshow/shared-memory-queue.c), so Discord,
++ * Zoom, Teams or a browser pick "OBS Virtual Camera" and see the iPad. OBS
++ * itself need not run, only be installed (it registers the camera).
++ *
++ * The reader drops a queue whose picture stays the same for ten of its reads,
++ * so the last picture is written again at a steady rate while the iPad sends.
++ * A few seconds without a picture closes the queue: the apps show OBS's
++ * placeholder until the camera comes back.
++ */
++#pragma once
++
++#ifdef _WIN32
++
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#include <objbase.h>
++#include <sddl.h>
++#include <wincodec.h>
++#include <wrl/client.h>
++
++#include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <cstring>
++#include <functional>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#pragma comment(lib, "windowscodecs.lib")
++#pragma comment(lib, "ole32.lib")
++#pragma comment(lib, "advapi32.lib")
++
++namespace enlace {
++
++/// The writer side of OBS's virtual camera queue.
++class ObsCameraQueue
++{
++public:
++    ~ObsCameraQueue() { close(); }
++
++    /// Whether OBS Studio's virtual camera is registered on this PC.
++    static bool installed()
++    {
++        HKEY key = nullptr;
++        if (RegOpenKeyExW(HKEY_CLASSES_ROOT, L"CLSID\\{A3FCE0F5-3493-419F-958A-ABA1250EC20B}", 0,
++                          KEY_READ, &key) != ERROR_SUCCESS)
++            return false;
++        RegCloseKey(key);
++        return true;
++    }
++
++    /// false with @p why: OBS is using its camera, or the memory is not there.
++    bool open(uint32_t cx, uint32_t cy, uint64_t interval100ns, std::string& why)
++    {
++        close();
++        const uint32_t frame = cx * cy * 3 / 2;
++        uint32_t offsets[3];
++        uint32_t size = align(static_cast<uint32_t>(sizeof(Header)));
++        for (uint32_t& off : offsets) {
++            off = size;
++            size = align(size + frame + kFrameHeader);
++        }
++        const std::wstring name = mappingName();
++
++        // Already there: OBS writing (its camera started), or a reader still
++        // holding a queue its writer left. Only the second is ours to take.
++        HANDLE h = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name.c_str());
++        if (h) {
++            auto* view = static_cast<uint8_t*>(MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0));
++            MEMORY_BASIC_INFORMATION mbi{};
++            if (!view || !VirtualQuery(view, &mbi, sizeof(mbi)) || mbi.RegionSize < size) {
++                if (view) UnmapViewOfFile(view);
++                CloseHandle(h);
++                why = "the virtual camera's memory is held by an app with an older size; retrying";
++                return false;
++            }
++            auto* hd = reinterpret_cast<Header*>(view);
++            const uint32_t before = hd->write_idx;
++            if (hd->state == kReady || hd->state == kStarting) {
++                Sleep(150);
++                if (hd->write_idx != before) {
++                    UnmapViewOfFile(view);
++                    CloseHandle(h);
++                    why = "OBS Studio is using its virtual camera";
++                    return false;
++                }
++            }
++            m_Map = h;
++            m_Base = view;
++        } else {
++            // Readable by every app (a browser's sandboxed capture process
++            // included); written only by its owner, SYSTEM and administrators.
++            SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, FALSE};
++            PSECURITY_DESCRIPTOR sd = nullptr;
++            if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
++                    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GR;;;WD)(A;;GR;;;AC)S:(ML;;NW;;;LW)",
++                    SDDL_REVISION_1, &sd, nullptr))
++                sa.lpSecurityDescriptor = sd;
++            h = CreateFileMappingW(INVALID_HANDLE_VALUE, sd ? &sa : nullptr, PAGE_READWRITE, 0, size,
++                                   name.c_str());
++            if (sd) LocalFree(sd);
++            if (!h) {
++                why = "could not create the virtual camera's memory (error " +
++                      std::to_string(GetLastError()) + ")";
++                return false;
++            }
++            m_Base = static_cast<uint8_t*>(MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0));
++            if (!m_Base) {
++                CloseHandle(h);
++                why = "could not map the virtual camera's memory";
++                return false;
++            }
++            m_Map = h;
++        }
++
++        Header header{};
++        header.state = kStarting;
++        header.cx = cx;
++        header.cy = cy;
++        header.interval = interval100ns;
++        for (int i = 0; i < 3; i++) header.offsets[i] = offsets[i];
++        std::memcpy(m_Base, &header, sizeof(header));
++        for (int i = 0; i < 3; i++) {
++            m_Ts[i] = reinterpret_cast<uint64_t*>(m_Base + offsets[i]);
++            m_Frame[i] = m_Base + offsets[i] + kFrameHeader;
++        }
++        m_FrameSize = frame;
++        return true;
++    }
++
++    bool isOpen() const { return m_Base != nullptr; }
++
++    /// One NV12 picture of the size given to open(): Y, then interleaved UV.
++    void write(const uint8_t* nv12, uint64_t ts)
++    {
++        if (!m_Base) return;
++        auto* hd = reinterpret_cast<Header*>(m_Base);
++        const uint32_t inc = InterlockedIncrement(reinterpret_cast<volatile LONG*>(&hd->write_idx));
++        const uint32_t idx = inc % 3;
++        *m_Ts[idx] = ts;
++        std::memcpy(m_Frame[idx], nv12, m_FrameSize);
++        MemoryBarrier();
++        hd->read_idx = inc;
++        hd->state = kReady;
++    }
++
++    void close()
++    {
++        if (!m_Base) return;
++        reinterpret_cast<Header*>(m_Base)->state = kStopping;
++        UnmapViewOfFile(m_Base);
++        CloseHandle(m_Map);
++        m_Base = nullptr;
++        m_Map = nullptr;
++    }
++
++private:
++    struct Header
++    {
++        volatile uint32_t write_idx;
++        volatile uint32_t read_idx;
++        volatile uint32_t state;
++        uint32_t offsets[3];
++        uint32_t type;
++        uint32_t cx;
++        uint32_t cy;
++        uint64_t interval;
++        uint32_t reserved[8];
++    };
++    static constexpr uint32_t kStarting = 1, kReady = 2, kStopping = 3;
++    static constexpr uint32_t kFrameHeader = 32;
++    static uint32_t align(uint32_t v) { return (v + 31) & ~31u; }
++
++    /// The apps read the name in their own session: a worker in session 0
++    /// writes it into the session of the user at the console.
++    static std::wstring mappingName()
++    {
++        DWORD session = 0;
++        ProcessIdToSessionId(GetCurrentProcessId(), &session);
++        if (session == 0) {
++            const DWORD user = WTSGetActiveConsoleSessionId();
++            if (user != 0 && user != 0xFFFFFFFF)
++                return L"Session\\" + std::to_wstring(user) + L"\\OBSVirtualCamVideo";
++        }
++        return L"OBSVirtualCamVideo";
++    }
++
++    HANDLE m_Map = nullptr;
++    uint8_t* m_Base = nullptr;
++    uint64_t* m_Ts[3] = {};
++    uint8_t* m_Frame[3] = {};
++    uint32_t m_FrameSize = 0;
++};
++
++/// Pictures from the iPad to the virtual camera, on a thread of its own: the
++/// newest one wins, a slow decode never holds the data channel.
++class IpadCamera
++{
++public:
++    static constexpr uint32_t kWidth = 1280, kHeight = 720, kFps = 30;
++    /// Called on the camera's thread: "" once pictures flow, else why not.
++    using Status = std::function<void(const std::string&)>;
++
++    explicit IpadCamera(Status status) : m_Status(std::move(status))
++    {
++        m_Thread = std::thread([this] { run(); });
++    }
++
++    ~IpadCamera()
++    {
++        {
++            std::lock_guard<std::mutex> lk(m_Mutex);
++            m_Quit = true;
++        }
++        m_Cv.notify_all();
++        if (m_Thread.joinable()) m_Thread.join();
++    }
++
++    void push(const uint8_t* data, size_t size)
++    {
++        {
++            std::lock_guard<std::mutex> lk(m_Mutex);
++            m_Pending.assign(data, data + size);
++            m_HasPending = true;
++            m_Off = false;
++        }
++        m_Cv.notify_all();
++    }
++
++    /// The iPad turned its camera off.
++    void off()
++    {
++        {
++            std::lock_guard<std::mutex> lk(m_Mutex);
++            m_Off = true;
++            m_HasPending = false;
++        }
++        m_Cv.notify_all();
++    }
++
++private:
++    void run()
++    {
++        const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
++        Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
++        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
++
++        std::vector<uint8_t> nv12(kWidth * kHeight * 3 / 2);
++        std::vector<uint8_t> jpeg, bgra;
++        ObsCameraQueue queue;
++        std::string lastStatus = "-";
++        auto report = [&](const std::string& s) {
++            if (s == lastStatus) return;
++            lastStatus = s;
++            if (m_Status) m_Status(s);
++        };
++        using Clock = std::chrono::steady_clock;
++        const auto period = std::chrono::microseconds(1000000 / kFps);
++        Clock::time_point lastPicture{}, nextOpen{}, nextWrite = Clock::now();
++
++        for (;;) {
++            bool fresh = false, off = false;
++            {
++                std::unique_lock<std::mutex> lk(m_Mutex);
++                m_Cv.wait_until(lk, nextWrite, [&] { return m_Quit || m_HasPending || m_Off; });
++                if (m_Quit) break;
++                if (m_HasPending) {
++                    jpeg.swap(m_Pending);
++                    m_HasPending = false;
++                    fresh = true;
++                }
++                off = m_Off;
++                m_Off = false;
++            }
++            const auto now = Clock::now();
++            if (off) {
++                queue.close();
++                lastPicture = {};
++                lastStatus = "-";
++                continue;
++            }
++            if (fresh && wic && decode(wic.Get(), jpeg, bgra, nv12)) {
++                lastPicture = now;
++                if (nextWrite > now + period) nextWrite = now;
++            }
++
++            const bool live = lastPicture != Clock::time_point{} && now - lastPicture < std::chrono::seconds(3);
++            if (!live) {
++                if (queue.isOpen()) queue.close();
++                nextWrite = now + std::chrono::hours(1);
++                continue;
++            }
++            if (!queue.isOpen() && now >= nextOpen) {
++                std::string why;
++                if (queue.open(kWidth, kHeight, 10000000ull / kFps, why)) {
++                    report("");
++                } else {
++                    report(why);
++                    nextOpen = now + std::chrono::seconds(2);
++                }
++            }
++            if (now >= nextWrite) {
++                LARGE_INTEGER qpc, freq;
++                QueryPerformanceCounter(&qpc);
++                QueryPerformanceFrequency(&freq);
++                queue.write(nv12.data(), static_cast<uint64_t>(qpc.QuadPart) * 10000000ull /
++                                             static_cast<uint64_t>(freq.QuadPart));
++                nextWrite = std::max(nextWrite + period, now);
++            }
++        }
++        queue.close();
++        wic.Reset();
++        if (SUCCEEDED(co)) CoUninitialize();
++    }
++
++    /// JPEG → fitted into kWidth × kHeight with black bars → NV12 (BT.601,
++    /// limited range: what webcams send and apps assume).
++    static bool decode(IWICImagingFactory* wic, const std::vector<uint8_t>& jpeg, std::vector<uint8_t>& bgra,
++                       std::vector<uint8_t>& nv12)
++    {
++        using Microsoft::WRL::ComPtr;
++        if (jpeg.size() < 4) return false;
++        ComPtr<IWICStream> stream;
++        ComPtr<IWICBitmapDecoder> decoder;
++        ComPtr<IWICBitmapFrameDecode> frame;
++        ComPtr<IWICBitmapScaler> scaler;
++        ComPtr<IWICFormatConverter> converter;
++        UINT w = 0, h = 0;
++        if (FAILED(wic->CreateStream(&stream)) ||
++            FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(jpeg.data()), static_cast<DWORD>(jpeg.size()))) ||
++            FAILED(wic->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder)) ||
++            FAILED(decoder->GetFrame(0, &frame)) || FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0)
++            return false;
++        const double k = std::min(double(kWidth) / w, double(kHeight) / h);
++        const UINT dw = std::max<UINT>(2, std::min<UINT>(kWidth, UINT(w * k + 0.5)) & ~1u);
++        const UINT dh = std::max<UINT>(2, std::min<UINT>(kHeight, UINT(h * k + 0.5)) & ~1u);
++        if (FAILED(wic->CreateBitmapScaler(&scaler)) ||
++            FAILED(scaler->Initialize(frame.Get(), dw, dh, WICBitmapInterpolationModeLinear)) ||
++            FAILED(wic->CreateFormatConverter(&converter)) ||
++            FAILED(converter->Initialize(scaler.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
++                                         nullptr, 0.0, WICBitmapPaletteTypeCustom)))
++            return false;
++        bgra.resize(size_t(dw) * dh * 4);
++        if (FAILED(converter->CopyPixels(nullptr, dw * 4, static_cast<UINT>(bgra.size()), bgra.data())))
++            return false;
++
++        uint8_t* yPlane = nv12.data();
++        uint8_t* uvPlane = nv12.data() + kWidth * kHeight;
++        std::memset(yPlane, 16, kWidth * kHeight);
++        std::memset(uvPlane, 128, kWidth * kHeight / 2);
++        const UINT ox = ((kWidth - dw) / 2) & ~1u, oy = ((kHeight - dh) / 2) & ~1u;
++        for (UINT y = 0; y < dh; y++) {
++            const uint8_t* s = bgra.data() + size_t(y) * dw * 4;
++            uint8_t* d = yPlane + size_t(oy + y) * kWidth + ox;
++            for (UINT x = 0; x < dw; x++, s += 4)
++                d[x] = uint8_t((66 * s[2] + 129 * s[1] + 25 * s[0] + 128) / 256 + 16);
++        }
++        for (UINT y = 0; y < dh; y += 2) {
++            const uint8_t* a = bgra.data() + size_t(y) * dw * 4;
++            const uint8_t* b = a + size_t(dw) * 4;
++            uint8_t* d = uvPlane + size_t((oy + y) / 2) * kWidth + ox;
++            for (UINT x = 0; x < dw; x += 2, a += 8, b += 8, d += 2) {
++                const int B = (a[0] + a[4] + b[0] + b[4]) / 4;
++                const int G = (a[1] + a[5] + b[1] + b[5]) / 4;
++                const int R = (a[2] + a[6] + b[2] + b[6]) / 4;
++                d[0] = uint8_t(std::clamp((-38 * R - 74 * G + 112 * B + 128) / 256 + 128, 0, 255));
++                d[1] = uint8_t(std::clamp((112 * R - 94 * G - 18 * B + 128) / 256 + 128, 0, 255));
++            }
++        }
++        return true;
++    }
++
++    Status m_Status;
++    std::thread m_Thread;
++    std::mutex m_Mutex;
++    std::condition_variable m_Cv;
++    std::vector<uint8_t> m_Pending;
++    bool m_HasPending = false;
++    bool m_Off = false;
++    bool m_Quit = false;
++};
++
++} // namespace enlace
++
++#endif // _WIN32

@@ -24,6 +24,10 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private let soft = SoftKeyboard()
   private let hud = Hud()
   private let pip = Pip()
+  private let camera = Camera()
+  /// El PC anuncio la camara (cameracaps) y por que no, si no.
+  private var cameraAvailable = false
+  private var cameraWhy = ""
   private let status = StatusView()
   private let statsLabel = PaddedLabel()
   private let note = PaddedLabel()
@@ -93,6 +97,9 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     input.onPasteUnavailable = { [weak self] in self?.say("No hay texto disponible para pegar en este PC.") }
     input.onPasteFiles = { [weak self] in self?.pasteFiles() ?? false }
     pip.onClosed = { [weak self] in self?.session.finish("background") }
+    camera.onFrame = { [weak session] jpeg in
+      DispatchQueue.main.async { _ = session?.transmitCamera(jpeg) }
+    }
     stage.addInteraction(UIPointerInteraction(delegate: self))
     soft.input = input
     soft.onVisibility = { [weak self] shown in
@@ -193,6 +200,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private func opened() {
     status.hide()
     input.begin()
+    pip.automatic = true
     let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.updateStats() }
     RunLoop.main.add(t, forMode: .common)
     statsTimer = t
@@ -227,6 +235,15 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
       fileClipboardAvailable = input.clipboard && (m["files"] as? Bool ?? false)
       hud.pasteAvailable = input.clipboard
     case "fileclipboardack": fileClipboard.acknowledge(m)
+    case "cameracaps":
+      cameraAvailable = m["available"] as? Bool == true && m["channel"] as? Int == 7
+      cameraWhy = m["why"] as? String ?? ""
+    case "camerastatus":
+      if m["ok"] as? Bool == true {
+        say("Cámara del iPad en el PC: elige «OBS Virtual Camera» en Discord, Zoom o Teams.")
+      } else {
+        say("El PC no muestra la cámara: \(m["why"] as? String ?? "error desconocido").")
+      }
     case "clipboard": input.hostCopied(m["text"] as? String ?? "")
     default: break
     }
@@ -235,7 +252,11 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private func close(_ reason: String, _ message: String) {
     guard !closed else { return }
     closed = true
-    pip.stop()
+    pip.reset()
+    if camera.running {
+      camera.stop()
+      session.cameraOff()
+    }
     backgroundExit?.cancel()
     fileTransfer?.cancel()
     fileClipboard.cancel()
@@ -286,6 +307,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
       view.setNeedsLayout()
     case .secure: input.secureAttention()
     case .mic: toggleMic()
+    case .camera: toggleCamera()
     case .pip:
       if pip.active { pip.stop() } else { floatAway() }
     case .paste:
@@ -336,6 +358,28 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   }
 
   @objc private func swipedUp() { floatAway() }
+
+  // MARK: - Camara
+
+  private func toggleCamera() {
+    if camera.running {
+      camera.stop()
+      session.cameraOff()
+      hud.camera = false
+      return say("Cámara cerrada.")
+    }
+    guard session.open else { return }
+    guard cameraAvailable else {
+      return say(cameraWhy.isEmpty ? "El MoonlightWeb de este PC aún no admite la cámara del iPad." : cameraWhy)
+    }
+    Camera.authorize { [weak self] ok in
+      guard let self, !self.closed, self.session.open else { return }
+      guard ok else { return self.say("Enlace no tiene permiso para la cámara: actívalo en Ajustes › Enlace.") }
+      guard self.camera.start(front: true) else { return self.say("No se pudo abrir la cámara del iPad.") }
+      self.hud.camera = true
+      self.say("Abriendo la cámara…")
+    }
+  }
 
   // MARK: - Microfono
 
@@ -515,7 +559,10 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     on(UIPointerLockState.didChangeNotification) { [weak self] _ in
       self?.releaseButtons()
     }
-    on(UIApplication.willResignActiveNotification) { [weak self] _ in self?.releaseInput() }
+    on(UIApplication.willResignActiveNotification) { [weak self] _ in
+      self?.releaseInput()
+      if let self, self.session.open, !self.closed { self.pip.refresh() }
+    }
     on(UIApplication.willEnterForegroundNotification) { [weak self] _ in
       self?.backgroundExit?.cancel()
       self?.backgroundExit = nil
@@ -524,6 +571,8 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     }
     on(UIApplication.didBecomeActiveNotification) { [weak self] _ in
       guard let self, !self.closed else { return }
+      // De vuelta en la app: la transmision vuelve a pantalla completa.
+      if self.pip.active { self.pip.stop() }
       self.refreshChrome()
       if !self.soft.isFirstResponder { self.stage.becomeFirstResponder() }
     }
@@ -533,7 +582,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
       // Sin ventana flotante (no empezo o se cerro) la transmision termina.
       self.backgroundExit?.cancel()
       let timeout = DispatchWorkItem { [weak self] in
-        guard let self, !self.closed, UIApplication.shared.applicationState == .background, !self.pip.active else { return }
+        guard let self, !self.closed, UIApplication.shared.applicationState == .background, !self.pip.busy else { return }
         self.session.finish("background")
       }
       self.backgroundExit = timeout
@@ -832,13 +881,19 @@ final class StatusView: UIView {
 
 /// El menu flotante: tres dedos o ⌃⌥M.
 final class Hud: UIView {
-  enum Action { case close, quit, smaller, bigger, keyboard, capture, mic, pip, stats, paste, secure, key(Int) }
+  enum Action { case close, quit, smaller, bigger, keyboard, capture, mic, camera, pip, stats, paste, secure, key(Int) }
   var onAction: ((Action) -> Void)?
   var capture = true { didSet { captureButton.isSelected = capture } }
   var mic = false {
     didSet {
       micButton.isSelected = mic
       micButton.configuration?.image = UIImage(systemName: mic ? "mic.fill" : "mic.slash")
+    }
+  }
+  var camera = false {
+    didSet {
+      cameraButton.isSelected = camera
+      cameraButton.configuration?.image = UIImage(systemName: camera ? "video.fill" : "video.slash")
     }
   }
   var keyboard = false { didSet { keyboardButton.isSelected = keyboard } }
@@ -851,6 +906,7 @@ final class Hud: UIView {
   private lazy var statsButton = make("chart.bar", "Estadísticas", .stats, toggle: true)
   private lazy var pasteButton = small("Pegar del iPad", .paste)
   private lazy var micButton = make("mic.slash", "Micrófono", .mic, toggle: true)
+  private lazy var cameraButton = make("video.slash", "Cámara", .camera, toggle: true)
   private let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterialDark))
   private let scroll = UIScrollView()
   private let stack = UIStackView()
@@ -873,7 +929,7 @@ final class Hud: UIView {
 
     let main = [
       make("chevron.up", "Ocultar", .close), make("minus.magnifyingglass", "Reducir escala", .smaller),
-      make("plus.magnifyingglass", "Aumentar escala", .bigger), keyboardButton, captureButton, micButton, floatingButton,
+      make("plus.magnifyingglass", "Aumentar escala", .bigger), keyboardButton, captureButton, micButton, cameraButton, floatingButton,
       statsButton, make("rectangle.portrait.and.arrow.right", "Salir", .quit),
     ]
     let keys: [(String, Action)] = [("Esc", .key(0x29))] + (1...12).map { ("F\($0)", .key(0x39 + $0)) }

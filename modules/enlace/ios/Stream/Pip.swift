@@ -25,6 +25,13 @@ final class Pip: NSObject, AVPictureInPictureControllerDelegate, AVPictureInPict
   private var possible: NSKeyValueObservation?
   private var startTimeout: DispatchWorkItem?
   private(set) var active = false
+  /// Activo o a punto: la app no debe cerrar la transmision por estar en segundo plano.
+  var busy: Bool { active || starting || wantsStart }
+  /// Solo con la transmision en marcha: al ir al inicio o a otra app, iPadOS
+  /// pasa la pantalla del PC a la ventana flotante. Fuera de ella, nunca.
+  var automatic = false {
+    didSet { controller?.canStartPictureInPictureAutomaticallyFromInline = automatic }
+  }
 
   override init() {
     super.init()
@@ -39,7 +46,7 @@ final class Pip: NSObject, AVPictureInPictureControllerDelegate, AVPictureInPict
     guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
     let c = AVPictureInPictureController(contentSource: .init(sampleBufferDisplayLayer: layer, playbackDelegate: self))
     c.delegate = self
-    c.canStartPictureInPictureAutomaticallyFromInline = true
+    c.canStartPictureInPictureAutomaticallyFromInline = false
     c.requiresLinearPlayback = true
     controller = c
     possible = c.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] _, _ in
@@ -80,6 +87,28 @@ final class Pip: NSObject, AVPictureInPictureControllerDelegate, AVPictureInPict
   func stop() {
     clearStartRequest()
     controller?.stopPictureInPicture()
+  }
+
+  /// La app esta por salir: la capa toma el proximo cuadro completo, para que
+  /// la ventana flotante no empiece con una imagen vieja.
+  func refresh() {
+    lock.lock()
+    if !feeding { primed = false }
+    needKey = true
+    lock.unlock()
+    onNeedKey?()
+  }
+
+  /// Fin de la transmision: sin inicio automatico y sin la ultima imagen.
+  func reset() {
+    automatic = false
+    stop()
+    lock.lock()
+    feeding = false
+    primed = true
+    needKey = true
+    lock.unlock()
+    layer.flush()
   }
 
   /// Cola de video. false = hace falta un cuadro completo.

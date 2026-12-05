@@ -5,7 +5,7 @@ on:
     branches: [revision-enlace]
     paths:
       - .github/workflows/moonlightweb-archivos.yml
-      - scripts/moonlightweb-file-clipboard.patch
+      - scripts/moonlightweb-enlace.patch
 permissions:
   contents: read
 jobs:
@@ -20,9 +20,9 @@ jobs:
           ref: 9c9f8f9839a7e866ff913edf607801f6d9c045c6
           path: moonlight-web
           submodules: recursive
-      - name: Aplicar portapapeles de archivos
+      - name: Aplicar el parche de Enlace (archivos y cámara)
         working-directory: moonlight-web
-        run: git apply --check ../scripts/moonlightweb-file-clipboard.patch && git apply ../scripts/moonlightweb-file-clipboard.patch
+        run: git apply --check ../scripts/moonlightweb-enlace.patch && git apply ../scripts/moonlightweb-enlace.patch
       - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06
         with:
           version: 6.11.2

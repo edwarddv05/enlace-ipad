@@ -59,6 +59,9 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   /// anuncia en clipboardcaps; si no, los archivos van por el de entrada.
   private var filesCh: RTCDataChannel?
   private var filesChannelAnnounced = false
+  /// La camara del iPad (id 7, negociado): sin orden y sin reenviar lo que
+  /// tarda mas de 150 ms. Solo se usa si el PC la anuncia en cameracaps.
+  private var cameraCh: RTCDataChannel?
   private var ws: URLSessionWebSocketTask?
   /// El modo -tcp del PC ofrece UDP y TCP a la vez: ICE prueba los dos en la
   /// misma conexion y se queda con UDP si llega. Sin reabrir la sesion ni
@@ -250,15 +253,22 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     fc.isNegotiated = true
     fc.channelId = 6
     fc.isOrdered = true
+    let cc = RTCDataChannelConfiguration()
+    cc.isNegotiated = true
+    cc.channelId = 7
+    cc.isOrdered = false
+    cc.maxPacketLifeTime = 150
     audio = a
     factory = f
     pc = p
     videoCh = p.dataChannel(forLabel: "video", configuration: v)
     inputCh = p.dataChannel(forLabel: "input", configuration: i)
     filesCh = p.dataChannel(forLabel: "files", configuration: fc)
+    cameraCh = p.dataChannel(forLabel: "camera", configuration: cc)
     videoCh?.delegate = self
     inputCh?.delegate = self
     filesCh?.delegate = self
+    cameraCh?.delegate = self
   }
 
   /// La firma del PC se comprueba ANTES de aceptar nada de su oferta.
@@ -372,6 +382,8 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     inputCh = nil
     filesCh = nil
     filesChannelAnnounced = false
+    cameraCh?.delegate = nil
+    cameraCh = nil
     pc?.delegate = nil
     pc?.close()
     pc = nil
@@ -435,6 +447,19 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   /// Los archivos del portapapeles: por su canal si el PC lo tiene.
   func transmitFile(_ o: [String: Any]) -> Bool {
     transmit(o, on: filesChannelAnnounced && filesCh?.readyState == .open ? filesCh : inputCh)
+  }
+
+  /// Un cuadro de la camara. Desde cualquier hilo. false = canal cerrado o
+  /// con medio segundo de cuadros por salir: este se descarta.
+  func transmitCamera(_ jpeg: Data) -> Bool {
+    guard let c = cameraCh, c.readyState == .open, c.bufferedAmount < 512 * 1024 else { return false }
+    return c.sendData(RTCDataBuffer(data: jpeg, isBinary: true))
+  }
+
+  /// La camara se apago en el iPad: el PC muestra la imagen de espera de OBS.
+  func cameraOff() {
+    guard let c = cameraCh, c.readyState == .open, let d = try? JSONSerialization.data(withJSONObject: ["type": "camera", "on": false]) else { return }
+    c.sendData(RTCDataBuffer(data: d, isBinary: false))
   }
 
   private func transmit(_ o: [String: Any], on channel: RTCDataChannel?) -> Bool {

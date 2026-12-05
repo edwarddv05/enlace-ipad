@@ -18,6 +18,7 @@
         "UIApplicationSupportsIndirectInputEvents": true,
         "ITSAppUsesNonExemptEncryption": false,
         "NSMicrophoneUsageDescription": "Para que el PC oiga tu voz cuando abres el micrófono desde el menú de la transmisión.",
+        "NSCameraUsageDescription": "Para usar la cámara del iPad como cámara del PC en Discord, Zoom o Teams cuando la abres desde el menú de la transmisión.",
         "UIBackgroundModes": [
           "audio"
         ]
