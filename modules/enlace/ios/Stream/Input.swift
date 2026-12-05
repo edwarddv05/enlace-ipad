@@ -20,6 +20,8 @@ final class Input {
   private var swallow = Set<Int>()
   private var pasteSeen: Int?
   private var pendingAccent: String?
+  /// Un acento espera la siguiente letra.
+  var accentPending: Bool { pendingAccent != nil }
   /// La tecla que dejo el acento en espera, tal cual (' o " en la internacional).
   private var pendingAccentKey: String?
   /// Bloq Mayus segun la tecla fisica (GameController), no segun iPadOS.

@@ -474,6 +474,11 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
       rest.remove(p)
       if down {
         uikitDown.insert(u)
+        // Tras un acento en espera el caracter ya viene compuesto (á): ese no
+        // es el de la tecla y no se guarda.
+        if !Keys.isModifier(u), !input.accentPending {
+          lastChars[charSlot(u)] = (k.characters, k.charactersIgnoringModifiers)
+        }
         keyDown(u, k.characters, unmodified: k.charactersIgnoringModifiers)
       } else {
         keyUp(u)
@@ -504,7 +509,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
       // UIKit trae el caracter y va primero; si no llega, esta es la red.
       guard !self.uikitDown.contains(u), !self.soft.isFirstResponder else { return }
       if self.pendingUp.contains(u) {
-        self.keyDown(u, "")
+        self.fallbackDown(u)
         self.keyUp(u)
       }
       guard self.pendingDown[u] == nil else { return }
@@ -512,11 +517,36 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
       let w = DispatchWorkItem { [weak self] in
         guard let self else { return }
         let released = self.pendingUp.contains(u)
-        self.keyDown(u, "")
+        self.fallbackDown(u)
         if released { self.keyUp(u) }
       }
       self.pendingDown[u] = w
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.012, execute: w)
+      // Sin caracter guardado de esta tecla, UIKit tiene mas margen: la
+      // posicion sola la lee el PC en su distribucion, no en la del iPad.
+      let wait = self.lastChars[self.charSlot(u)] == nil ? 0.08 : 0.012
+      DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: w)
+    }
+  }
+
+  /// Lo ultimo que UIKit dio para cada tecla con cada combinacion de
+  /// modificadores. Cuando UIKit no avisa a tiempo y la tecla llega solo por
+  /// GameController, se manda este caracter: con la posicion sola el PC
+  /// escribia lo de SU distribucion, y la tecla junto a la L salia unas veces
+  /// ñ (la del iPad) y otras ; (la del PC).
+  private var lastChars: [Int: (text: String, plain: String)] = [:]
+
+  private func charSlot(_ u: Int) -> Int {
+    let m = input.mods
+    return u << 4 | (m.shift ? 1 : 0) | (m.alt ? 2 : 0) | (m.ctrl ? 4 : 0) | (m.meta ? 8 : 0)
+  }
+
+  /// Pulsacion que solo trajo GameController.
+  private func fallbackDown(_ u: Int) {
+    if let c = lastChars[charSlot(u)] {
+      input.noteBracket(u, "red con el caracter guardado")
+      keyDown(u, c.text, unmodified: c.plain)
+    } else {
+      keyDown(u, "")
     }
   }
 
