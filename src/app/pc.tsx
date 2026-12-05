@@ -114,7 +114,7 @@ export default function PcForm() {
             label="Dirección"
             value={url}
             onChangeText={setUrl}
-            placeholder="nombre.trycloudflare.com"
+            placeholder="enlace.yuleisiyelder.com"
             keyboardType="url"
             autoFocus={!pc}
           />

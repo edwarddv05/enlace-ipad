@@ -29,6 +29,12 @@ enum Wire {
     framed([Data("\(proto)|launch".utf8), Data(hostId.utf8), nonce] + fields.map { Data($0.utf8) })
   }
 
+  /// Lo que firma un dispositivo de confianza para entrar sin PIN, o para
+  /// dejar de serlo (op = "login" | "forget").
+  static func deviceMessage(op: String, hostId: String, keyId: String, nonce: Data) -> Data {
+    framed([Data("MW-ENLACE-DEVICE-v1|\(op)".utf8), Data(hostId.utf8), Data(keyId.utf8), nonce])
+  }
+
   static func base64url(_ d: Data) -> String {
     d.base64EncodedString()
       .replacingOccurrences(of: "+", with: "-")

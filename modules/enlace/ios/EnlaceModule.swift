@@ -36,10 +36,17 @@ public class EnlaceModule: Module {
       try Api.of(url).trust(fingerprint)
     }
 
-    /// Olvida la clave y la sesion del PC: volver a usarlo exige el PIN.
-    AsyncFunction("forget") { (url: String, hostId: String) in
-      if !hostId.isEmpty { Keychain.remove("host:" + hostId) }
-      try? Api.of(url).clearCookies()
+    /// Olvida la clave y la sesion del PC, y el PC deja de confiar en este
+    /// iPad: volver a usarlo exige el PIN.
+    AsyncFunction("forget") { (url: String, hostId: String, promise: Promise) in
+      self.run(promise) {
+        let api = try Api.of(url)
+        // hostId vacio: otra entrada usa el mismo PC y sigue confiando en el iPad.
+        await api.forgetDevice(revoke: !hostId.isEmpty)
+        if !hostId.isEmpty { Keychain.remove("host:" + hostId) }
+        api.clearCookies()
+        return true
+      }
     }
 
     AsyncFunction("probe444") { (promise: Promise) in

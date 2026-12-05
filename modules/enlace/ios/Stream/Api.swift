@@ -149,8 +149,20 @@ final class Api: NSObject, URLSessionDelegate {
     return r
   }
 
+  /// Una peticion. Si el PC ya no conoce la sesion (caduco, se revoco, se
+  /// perdio la cookie) y este iPad es de confianza, entra con su clave y la
+  /// repite: el PIN solo hace falta la primera vez.
   @discardableResult
   func call(_ path: String, _ body: [String: Any]? = nil) async throws -> [String: Any] {
+    do {
+      return try await send(path, body)
+    } catch let e as EnlaceError where e.code == EnlaceError.needsPin.code && !path.hasPrefix("/api/auth/") && trustedHost != nil {
+      try await signIn()
+      return try await send(path, body)
+    }
+  }
+
+  private func send(_ path: String, _ body: [String: Any]?) async throws -> [String: Any] {
     var r = request(path)
     if let body {
       r.httpMethod = "POST"
@@ -170,7 +182,7 @@ final class Api: NSObject, URLSessionDelegate {
         }
         throw EnlaceError(code: "tls", message: "El certificado de esa direccion no es valido.")
       case .cannotFindHost, .dnsLookupFailed:
-        throw EnlaceError(code: "network", message: "Esa direccion no existe. La del tunel cambia cada vez que se reinicia.")
+        throw EnlaceError(code: "network", message: "Esa direccion no existe. Revisa que este bien escrita.")
       case .timedOut: throw EnlaceError(code: "network", message: "El PC no respondio a tiempo.")
       case .notConnectedToInternet: throw EnlaceError(code: "network", message: "El iPad no tiene conexion.")
       default: throw EnlaceError(code: "network", message: "No se pudo conectar con el PC.")
@@ -218,12 +230,13 @@ final class Api: NSObject, URLSessionDelegate {
 
   // MARK: - Operaciones
 
-  /// Empareja: el PIN registra la clave de este iPad y trae la del PC.
+  /// Empareja: el PIN registra la clave de este iPad y trae la del PC. El PC
+  /// guarda el iPad como dispositivo de confianza y no vuelve a pedir el PIN.
   func pair(pin: String, name: String) async throws -> String {
     let spki = try Identity.key().publicKey.derRepresentation
     let r = try await call(
       "/api/auth/validate",
-      ["pin": pin, "machine_name": name, "remember": true, "public_key": spki.base64EncodedString()])
+      ["pin": pin, "machine_name": name, "remember": true, "public_key": spki.base64EncodedString(), "trusted_device": true])
     guard let hostId = r["host_id"] as? String, !hostId.isEmpty, let s = r["host_public_key"] as? String, let d = Data(base64Encoded: s),
       let k = try? P256.Signing.PublicKey(derRepresentation: d)
     else { throw EnlaceError(code: "pin", message: r["error"] as? String ?? "El PIN no es correcto o el PC no envio su clave.") }
@@ -232,7 +245,80 @@ final class Api: NSObject, URLSessionDelegate {
     guard Keychain.set("host:" + hostId, k.derRepresentation) else {
       throw EnlaceError(code: "keychain", message: "No se pudo guardar la clave del PC.")
     }
+    if r["trusted_device"] as? String == "saved" {
+      UserDefaults.standard.set(hostId, forKey: trustKey)
+    } else {
+      // Un MoonlightWeb sin dispositivos de confianza: sigue con la sesion.
+      UserDefaults.standard.removeObject(forKey: trustKey)
+    }
     return hostId
+  }
+
+  // MARK: - Dispositivo de confianza
+
+  private var trustKey: String { "enlace.device." + Api.hostKey(base) }
+
+  /// El PC que guardo este iPad como de confianza, si lo hizo.
+  var trustedHost: String? { UserDefaults.standard.string(forKey: trustKey) }
+
+  private var signingIn: Task<Void, Error>?
+  private let signLock = NSLock()
+
+  /// Una sola entrada aunque fallen varias peticiones a la vez.
+  private func signIn() async throws {
+    let t: Task<Void, Error> = locked {
+      if let t = signingIn { return t }
+      let t = Task { try await self.deviceLogin() }
+      signingIn = t
+      return t
+    }
+    defer { locked { if signingIn == t { signingIn = nil } } }
+    try await t.value
+  }
+
+  private func locked<T>(_ f: () -> T) -> T {
+    signLock.lock()
+    defer { signLock.unlock() }
+    return f()
+  }
+
+  /// El PC da un nonce y este iPad lo firma con su clave del llavero.
+  private func deviceNonce(_ hostId: String) async throws -> (keyId: String, nonce: String, data: Data) {
+    let keyId = Wire.keyId(spki: try Identity.key().publicKey.derRepresentation)
+    let s: [String: Any]
+    do {
+      s = try await send("/api/auth/device/start", ["key_id": keyId])
+    } catch let e as EnlaceError where e.code == "unknown_device" || e.code.hasPrefix("http") {
+      // El PC ya no lo tiene (lo quitaron) o no sabe hacerlo: PIN.
+      if e.code == "unknown_device" { UserDefaults.standard.removeObject(forKey: trustKey) }
+      throw EnlaceError.needsPin
+    }
+    guard s["host_id"] as? String == hostId, let n = s["nonce"] as? String, let d = Data(base64Encoded: n) else {
+      throw EnlaceError.identity
+    }
+    return (keyId, n, d)
+  }
+
+  private func deviceLogin() async throws {
+    guard let hostId = trustedHost, let hostKey = Identity.hostKey(hostId) else { throw EnlaceError.needsPin }
+    let (keyId, n, nonce) = try await deviceNonce(hostId)
+    let sig = try Identity.sign(Wire.deviceMessage(op: "login", hostId: hostId, keyId: keyId, nonce: nonce))
+    let r = try await send("/api/auth/device/finish", ["key_id": keyId, "nonce": n, "sig": sig])
+    // Debe ser el mismo PC que se emparejo.
+    guard let s = r["host_public_key"] as? String, Data(base64Encoded: s) == hostKey.derRepresentation else {
+      throw EnlaceError.identity
+    }
+  }
+
+  /// "Olvidar este PC": el PC deja de confiar en este iPad. Sin conexion se
+  /// olvida igual en el iPad; en el PC se puede quitar a mano.
+  func forgetDevice(revoke: Bool) async {
+    guard let hostId = trustedHost else { return }
+    UserDefaults.standard.removeObject(forKey: trustKey)
+    guard revoke, let d = try? await deviceNonce(hostId),
+      let sig = try? Identity.sign(Wire.deviceMessage(op: "forget", hostId: hostId, keyId: d.keyId, nonce: d.data))
+    else { return }
+    _ = try? await send("/api/auth/device/forget", ["key_id": d.keyId, "nonce": d.nonce, "sig": sig])
   }
 
   /// Los PC y sus aplicaciones, en una sola lista.

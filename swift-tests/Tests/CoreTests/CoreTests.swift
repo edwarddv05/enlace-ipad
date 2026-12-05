@@ -14,6 +14,14 @@ final class CoreTests: XCTestCase {
     XCTAssertEqual(m, want)
   }
 
+  /// Igual que EnlaceDevices::message en MoonlightWeb (buildSignedMessage).
+  func testDeviceMessageFields() {
+    let m = Wire.deviceMessage(op: "login", hostId: "h", keyId: "k", nonce: Data([9]))
+    let want = Wire.framed([Data("MW-ENLACE-DEVICE-v1|login".utf8), Data("h".utf8), Data("k".utf8), Data([9])])
+    XCTAssertEqual(m, want)
+    XCTAssertNotEqual(m, Wire.deviceMessage(op: "forget", hostId: "h", keyId: "k", nonce: Data([9])))
+  }
+
   func testRawSignatureRoundTrip() throws {
     let k = P256.Signing.PrivateKey()
     XCTAssertEqual(k.publicKey.derRepresentation.count, 91)

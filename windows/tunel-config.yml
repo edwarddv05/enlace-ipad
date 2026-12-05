@@ -8,7 +8,7 @@ loglevel: info
 no-autoupdate: true
 ingress:
   - hostname: enlace.yuleisiyelder.com
-    path: '^/(api/auth/validate|api/hosts(/[^/]+(/(apps|launch-proof|start|quit))?)?|api/logs/client|ws[0-9]{0,3}(/stream)?)$'
+    path: '^/(api/auth/(validate|device/(start|finish|forget))|api/hosts(/[^/]+(/(apps|launch-proof|start|quit))?)?|api/logs/client|ws[0-9]{0,3}(/stream)?)$'
     service: https://127.0.0.1:443
     originRequest:
       noTLSVerify: true

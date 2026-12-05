@@ -16,6 +16,14 @@ try {
     $actual = Join-Path $dir 'MoonlightWeb.exe'
     if (-not (Test-Path $nuevo)) { throw "No esta $nuevo" }
 
+    # El vigilante (vigilar-moonlightweb.ps1) lo reabriria a mitad de la copia.
+    $vigilante = Get-ScheduledTask -TaskName 'Enlace - vigilar MoonlightWeb' -ErrorAction SilentlyContinue
+    if ($vigilante) {
+        Disable-ScheduledTask -InputObject $vigilante | Out-Null
+        Stop-ScheduledTask -InputObject $vigilante
+        Say 'Vigilante en pausa'
+    }
+
     Say 'Parando MoonlightWeb'
     Stop-Service 'MoonlightWeb Worker' -Force
     Get-Process MoonlightWeb -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -39,4 +47,11 @@ try {
 } catch {
     Say "ERROR: $_"
     try { Start-Service 'MoonlightWeb Worker' -ErrorAction SilentlyContinue } catch {}
+} finally {
+    # El vigilante vuelve y abre el servidor en la sesion del usuario.
+    if ($vigilante) {
+        Enable-ScheduledTask -InputObject $vigilante | Out-Null
+        Start-ScheduledTask -InputObject $vigilante
+        Say 'Vigilante de nuevo en marcha'
+    }
 }

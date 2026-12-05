@@ -51,6 +51,355 @@ index d7127d5..9a4a2e8 100644
  /// The directory this process writes its crash dumps to, made if missing.
  /// Empty: no place could be had.
  QString crashDir();
+diff --git a/backend/src/server/AuthManager.h b/backend/src/server/AuthManager.h
+index 2923528..5f6759e 100644
+--- a/backend/src/server/AuthManager.h
++++ b/backend/src/server/AuthManager.h
+@@ -50,7 +50,8 @@ enum class SessionOrigin
+     Qr,          ///< MW-PAIR-v1, a phone's QR code approved by the house
+     HomeScreen,  ///< a home-screen shortcut's single-use key, through the tunnel
+     HostKey,     ///< the host machine's own key
+-    Tv           ///< a TV on plain HTTP (createLanHttpSession)
++    Tv,          ///< a TV on plain HTTP (createLanHttpSession)
++    Device       ///< Enlace: a trusted device's signed login (EnlaceDevices.h)
+ };
+ 
+ /// Its name in sessions.json and the sessions list.
+@@ -64,6 +65,7 @@ inline QString sessionOriginName(SessionOrigin origin)
+     case SessionOrigin::HomeScreen: return QStringLiteral("homescreen");
+     case SessionOrigin::HostKey: return QStringLiteral("hostkey");
+     case SessionOrigin::Tv: return QStringLiteral("tv");
++    case SessionOrigin::Device: return QStringLiteral("device");
+     case SessionOrigin::Unknown: break;
+     }
+     return QStringLiteral("unknown");
+@@ -75,7 +77,7 @@ inline SessionOrigin sessionOriginFromName(const QString& name)
+ {
+     for (SessionOrigin o : {SessionOrigin::Certificate, SessionOrigin::Pin, SessionOrigin::PinProof,
+                             SessionOrigin::Qr, SessionOrigin::HomeScreen, SessionOrigin::HostKey,
+-                            SessionOrigin::Tv}) {
++                            SessionOrigin::Tv, SessionOrigin::Device}) {
+         if (name == sessionOriginName(o)) return o;
+     }
+     return SessionOrigin::Unknown;
+diff --git a/backend/src/server/EnlaceDevices.h b/backend/src/server/EnlaceDevices.h
+new file mode 100644
+index 0000000..e9f031a
+--- /dev/null
++++ b/backend/src/server/EnlaceDevices.h
+@@ -0,0 +1,200 @@
++// Enlace: dispositivos de confianza.
++//
++// The Enlace iPad app pairs once with the PIN and asks, in the same request,
++// to be remembered as a trusted device ("trusted_device": true). Its P-256 key
++// (the one bound to the session, kept non-exportable in the iPad's keychain)
++// is then written here, in enlace-devices.json beside sessions.json, and it
++// does not expire with the session: whenever the session is gone (90 idle
++// days, revoked, cookie lost) the app signs a fresh nonce from this host and
++// gets a new remembered session, no PIN.
++//
++//   POST /api/auth/device/start   {key_id}                 -> {nonce, host_id}
++//   POST /api/auth/device/finish  {key_id, nonce, sig}     -> session cookie
++//   POST /api/auth/device/forget  {key_id, nonce, sig}     -> removed
++//
++// The signature is raw r||s over PairingCrypto::buildSignedMessage of
++// ["MW-ENLACE-DEVICE-v1|<op>", host_id, key_id, nonce], op = login | forget.
++// Only public keys are stored: the file is no secret, and deleting it (or an
++// entry) revokes the device, which then needs the PIN again.
++#pragma once
++
++#include "common/Logger.h"
++#include "common/PairingCrypto.h"
++
++#include <QDateTime>
++#include <QDir>
++#include <QFile>
++#include <QFileInfo>
++#include <QHash>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QSaveFile>
++#include <QStandardPaths>
++
++#include <iterator>
++
++class EnlaceDevices
++{
++public:
++    struct Device
++    {
++        QByteArray spki;
++        QString name;
++        qint64 addedAt = 0;
++        qint64 lastUsed = 0;
++    };
++
++    static EnlaceDevices& instance()
++    {
++        static EnlaceDevices d;
++        return d;
++    }
++
++    /// Remember @p spki (already validated by bindSessionKey). Same key again
++    /// only refreshes its name.
++    void add(const QByteArray& spki, const QString& name)
++    {
++        const QString id = PairingCrypto::keyId(spki);
++        const qint64 now = QDateTime::currentSecsSinceEpoch();
++        Device& d = m_devices[id];
++        if (d.spki.isEmpty()) d.addedAt = now;
++        d.spki = spki;
++        if (!name.trimmed().isEmpty()) d.name = name.trimmed().left(64);
++        d.lastUsed = now;
++        // A household has a handful; a full list means something is wrong,
++        // so the oldest-used goes rather than the file growing for ever.
++        while (m_devices.size() > kMaxDevices) m_devices.remove(oldestUsed());
++        save();
++        Logger::info(QStringLiteral("[Enlace] Trusted device %1 ('%2')").arg(id.left(12), d.name));
++    }
++
++    const Device* find(const QString& keyId) const
++    {
++        auto it = m_devices.constFind(keyId);
++        return it == m_devices.constEnd() ? nullptr : &it.value();
++    }
++
++    void touch(const QString& keyId)
++    {
++        auto it = m_devices.find(keyId);
++        if (it == m_devices.end()) return;
++        it->lastUsed = QDateTime::currentSecsSinceEpoch();
++        save();
++    }
++
++    bool remove(const QString& keyId)
++    {
++        if (!m_devices.remove(keyId)) return false;
++        save();
++        Logger::info(QStringLiteral("[Enlace] Device %1 is no longer trusted").arg(keyId.left(12)));
++        return true;
++    }
++
++    /// A single-use nonce for @p keyId, valid kNonceSecs. Empty when the key
++    /// is not trusted.
++    QByteArray issueNonce(const QString& keyId)
++    {
++        if (!find(keyId)) return {};
++        const qint64 now = QDateTime::currentSecsSinceEpoch();
++        for (auto it = m_nonces.begin(); it != m_nonces.end();)
++            it = now - it->at > kNonceSecs ? m_nonces.erase(it) : std::next(it);
++        Pending& p = m_nonces[keyId]; // one in flight per device: a new one replaces it
++        p.nonce = PairingCrypto::generateNonce();
++        p.at = now;
++        return p.nonce;
++    }
++
++    /// Spend the nonce of @p keyId and check @p sig over op/host/key/nonce.
++    /// The nonce is gone afterwards whatever the outcome.
++    bool verify(const QString& op, const QString& hostId, const QString& keyId,
++                const QByteArray& nonce, const QByteArray& sig)
++    {
++        const Device* d = find(keyId);
++        const auto it = m_nonces.constFind(keyId);
++        if (!d || it == m_nonces.constEnd()) return false;
++        const Pending p = it.value();
++        m_nonces.remove(keyId);
++        if (QDateTime::currentSecsSinceEpoch() - p.at > kNonceSecs || nonce.isEmpty() ||
++            nonce != p.nonce)
++            return false;
++        return PairingCrypto::verify(d->spki, message(op, hostId, keyId, nonce), sig);
++    }
++
++    static QByteArray message(const QString& op, const QString& hostId, const QString& keyId,
++                              const QByteArray& nonce)
++    {
++        return PairingCrypto::buildSignedMessage(
++            {QByteArray("MW-ENLACE-DEVICE-v1|") + op.toUtf8(), hostId.toUtf8(), keyId.toUtf8(), nonce});
++    }
++
++private:
++    static constexpr int kMaxDevices = 16;
++    static constexpr qint64 kNonceSecs = 60;
++
++    struct Pending
++    {
++        QByteArray nonce;
++        qint64 at = 0;
++    };
++
++    QHash<QString, Device> m_devices;
++    QHash<QString, Pending> m_nonces;
++
++    EnlaceDevices() { load(); }
++
++    static QString path()
++    {
++        return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) +
++               QStringLiteral("/enlace-devices.json");
++    }
++
++    QString oldestUsed() const
++    {
++        QString id;
++        qint64 at = 0;
++        for (auto it = m_devices.constBegin(); it != m_devices.constEnd(); ++it) {
++            if (id.isEmpty() || it->lastUsed < at) {
++                id = it.key();
++                at = it->lastUsed;
++            }
++        }
++        return id;
++    }
++
++    void load()
++    {
++        QFile f(path());
++        if (!f.open(QIODevice::ReadOnly)) return;
++        const QJsonArray list = QJsonDocument::fromJson(f.readAll()).object().value("devices").toArray();
++        for (const QJsonValue& v : list) {
++            const QJsonObject o = v.toObject();
++            Device d;
++            d.spki = QByteArray::fromBase64(o.value("public_key").toString().toLatin1());
++            if (!PairingCrypto::isValidP256Spki(d.spki)) continue;
++            d.name = o.value("name").toString();
++            d.addedAt = static_cast<qint64>(o.value("added_at").toDouble());
++            d.lastUsed = static_cast<qint64>(o.value("last_used").toDouble());
++            m_devices.insert(PairingCrypto::keyId(d.spki), d);
++        }
++    }
++
++    void save() const
++    {
++        QJsonArray list;
++        for (const Device& d : m_devices) {
++            list.append(QJsonObject{{"public_key", QString::fromLatin1(d.spki.toBase64())},
++                                    {"name", d.name},
++                                    {"added_at", static_cast<double>(d.addedAt)},
++                                    {"last_used", static_cast<double>(d.lastUsed)}});
++        }
++        QDir().mkpath(QFileInfo(path()).absolutePath());
++        QSaveFile f(path());
++        if (!f.open(QIODevice::WriteOnly)) {
++            Logger::warning(QStringLiteral("[Enlace] Cannot write %1").arg(path()));
++            return;
++        }
++        f.write(QJsonDocument(QJsonObject{{"devices", list}}).toJson());
++        f.commit();
++    }
++};
+diff --git a/backend/src/server/routes/AuthRoutes.cpp b/backend/src/server/routes/AuthRoutes.cpp
+index 04c5f64..de572ad 100644
+--- a/backend/src/server/routes/AuthRoutes.cpp
++++ b/backend/src/server/routes/AuthRoutes.cpp
+@@ -24,6 +24,7 @@
+ #include "server/AppSettings.h"
+ #include "server/NetClassify.h"
+ #include "server/SessionCookie.h"
++#include "server/EnlaceDevices.h"
+ #include "server/routes/PinProofRoutes.h"
+ #include "network/GeoIpService.h"
+ #include "common/Logger.h"
+@@ -140,6 +141,14 @@ void registerAuthRoutes(HttpServer& server, AuthManager& authManager, GeoIpServi
+             obj["pin_regenerated"] = true;
+             obj["remembered"] = remember;
+             bindKeyFromLoginBody(authManager, token, body, obj, settings);
++            // Enlace: the PIN once, then the key alone (EnlaceDevices.h).
++            if (remember && body.value(QStringLiteral("trusted_device")).toBool() &&
++                obj.value(QStringLiteral("pairing_key")).toString() == QLatin1String("bound")) {
++                EnlaceDevices::instance().add(
++                    QByteArray::fromBase64(body.value(QStringLiteral("public_key")).toString().toUtf8()),
++                    machineName);
++                obj["trusted_device"] = "saved";
++            }
+             HttpResponse resp = HttpResponse::json(obj);
+             resp.headers["Set-Cookie"] =
+                 sessionCookie(token, remember, authManager.cookieMaxAgeFor(token));
+@@ -160,6 +169,84 @@ void registerAuthRoutes(HttpServer& server, AuthManager& authManager, GeoIpServi
+         return HttpResponse::error(500, "Internal error");
+     });
+ 
++    // ── Enlace: trusted devices (EnlaceDevices.h) ──────────────────────────
++    // POST /api/auth/device/start — a nonce for a trusted key to sign.
++    server.router()->post("/api/auth/device/start", [&settings](const HttpRequest& req) {
++        const QJsonObject body = QJsonDocument::fromJson(req.body).object();
++        const QString keyId = body.value(QStringLiteral("key_id")).toString();
++        const QByteArray nonce = keyId.size() > 128 ? QByteArray()
++                                                    : EnlaceDevices::instance().issueNonce(keyId);
++        if (nonce.isEmpty()) {
++            QJsonObject e{{"status", "error"}, {"code", "unknown_device"},
++                          {"error", "This device is not trusted: pair it with the PIN"}};
++            return HttpResponse::json(e, 404);
++        }
++        QJsonObject obj = hostPairingIdentity(settings);
++        obj["nonce"] = QString::fromLatin1(nonce.toBase64());
++        return HttpResponse::json(obj);
++    });
++
++    // POST /api/auth/device/finish — the signed nonce for a remembered session,
++    // bound to the same key, as a PIN login with trusted_device would give.
++    server.router()->post("/api/auth/device/finish", [&authManager, &geoIpService,
++                                                      &settings](const HttpRequest& req) {
++        const QJsonObject body = QJsonDocument::fromJson(req.body).object();
++        const QString keyId = body.value(QStringLiteral("key_id")).toString();
++        const QJsonObject identity = hostPairingIdentity(settings);
++        EnlaceDevices& devices = EnlaceDevices::instance();
++        if (!devices.verify(QStringLiteral("login"), identity.value("host_id").toString(), keyId,
++                            QByteArray::fromBase64(body.value("nonce").toString().toLatin1()),
++                            QByteArray::fromBase64(body.value("sig").toString().toLatin1()))) {
++            Logger::warning(QStringLiteral("[Enlace] Device login refused for key %1 from %2")
++                                .arg(keyId.left(12), AuthManager::attemptAddress(
++                                                         req.clientAddress, req.headers)));
++            QJsonObject e{{"status", "error"}, {"code", "device_refused"},
++                          {"error", "The device signature was not accepted"}};
++            return HttpResponse::json(e, 401);
++        }
++        const EnlaceDevices::Device* device = devices.find(keyId);
++        const QByteArray spki = device->spki;
++        QString machineName = body.value(QStringLiteral("machine_name")).toString().trimmed();
++        if (machineName.isEmpty()) machineName = device->name;
++        const QString token =
++            authManager.createSession(SessionOrigin::Device, req.clientAddress, machineName);
++        if (!authManager.bindSessionKey(token, spki)) {
++            authManager.logoutSession(token);
++            return HttpResponse::error(500, "Could not bind the device key");
++        }
++        devices.touch(keyId);
++        geoIpService.lookupIp(req.clientAddress,
++                              [&authManager, token](const QString& city, const QString& country) {
++                                  authManager.setSessionGeo(token, city, country);
++                              });
++        Logger::info(QStringLiteral("[Enlace] Trusted device %1 signed in as '%2'")
++                         .arg(keyId.left(12), machineName));
++
++        QJsonObject obj = identity;
++        obj["status"] = "ok";
++        obj["remembered"] = true;
++        obj["auth_method"] = "device";
++        obj["pairing_key"] = "bound";
++        HttpResponse resp = HttpResponse::json(obj);
++        resp.headers["Set-Cookie"] = sessionCookie(token, true, authManager.cookieMaxAgeFor(token));
++        return resp;
++    });
++
++    // POST /api/auth/device/forget — the device itself, signing, stops being
++    // trusted ("Olvidar este PC" in the app). Its sessions end on their own.
++    server.router()->post("/api/auth/device/forget", [&settings](const HttpRequest& req) {
++        const QJsonObject body = QJsonDocument::fromJson(req.body).object();
++        const QString keyId = body.value(QStringLiteral("key_id")).toString();
++        EnlaceDevices& devices = EnlaceDevices::instance();
++        if (!devices.verify(QStringLiteral("forget"),
++                            hostPairingIdentity(settings).value("host_id").toString(), keyId,
++                            QByteArray::fromBase64(body.value("nonce").toString().toLatin1()),
++                            QByteArray::fromBase64(body.value("sig").toString().toLatin1())))
++            return HttpResponse::error(401, "The device signature was not accepted");
++        devices.remove(keyId);
++        return HttpResponse::json(QJsonObject{{"status", "ok"}});
++    });
++
+     // MW-TLS-v1 and MW-PIN-v1 (docs/design/tls-key-proof.md): the TLS proof and
+     // the PIN proved without being sent, under the host key as it stands now.
+     registerPinProofRoutes(*server.router(), authManager, geoIpService,
 diff --git a/backend/src/streaming/ClipboardBridge.cpp b/backend/src/streaming/ClipboardBridge.cpp
 index 928e7d7..930694d 100644
 --- a/backend/src/streaming/ClipboardBridge.cpp

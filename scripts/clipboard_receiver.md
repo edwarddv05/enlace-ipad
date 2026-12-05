@@ -13,3 +13,20 @@ Los archivos temporales de más de siete días se eliminan al preparar un nuevo 
 El mismo parche añade otro canal (id 7) por el que Enlace envía la cámara del iPad: cuadros JPEG de 1280×720 a 30 fps, sin orden y descartando los que llegan tarde. MoonlightWeb los escribe en la cámara virtual de OBS Studio, que tiene que estar instalado en el PC (no hace falta abrirlo). En Discord, Zoom o Teams se elige **OBS Virtual Camera**.
 
 Se abre desde el menú de la transmisión, con **Cámara**. Solo se ofrece cuando el PC transmitido es el mismo que ejecuta MoonlightWeb y la sesión no tiene restricciones. Si OBS está usando su propia cámara virtual, el PC lo avisa y no la toca. Cuando la cámara del iPad se cierra, o pasan tres segundos sin cuadros (por ejemplo, con Enlace en segundo plano), las apps vuelven a ver la imagen de espera de OBS.
+
+# El iPad como dispositivo de confianza
+
+El PIN solo hace falta para emparejar. En ese momento la app pide al PC que
+guarde el iPad como dispositivo de confianza (`"trusted_device": true` en
+`/api/auth/validate`), y MoonlightWeb apunta la clave pública del iPad en
+`%APPDATA%\MoonlightWeb\MoonlightWeb\enlace-devices.json`. Esa clave vive en el
+llavero del iPad, no sale de él ni entra en las copias de seguridad.
+
+Cuando la sesión ya no vale (90 días sin usarla, revocada, cookie perdida), la
+app entra sola: pide un nonce (`/api/auth/device/start`), lo firma con su
+clave y recibe una sesión nueva (`/api/auth/device/finish`). Comprueba además
+que la clave del PC es la misma que guardó al emparejar.
+
+Para dejar de confiar en un iPad: «Olvidar este PC» en la app (firma
+`/api/auth/device/forget`), o borrar su entrada, o el archivo entero, en el
+PC. Después hace falta el PIN otra vez.
