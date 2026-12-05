@@ -29,6 +29,18 @@ final class AudioOut: NSObject, RTCAudioDevice {
   }
   private var converter: AVAudioConverter?
 
+  /// Diagnostico del microfono: cuadros entregados a WebRTC desde que se abrio
+  /// y el ultimo problema visto. Lo lee la vista unos segundos despues.
+  private(set) var micFrames = 0
+  private(set) var micIssue = ""
+  private var micFormat = "-"
+
+  var micState: String {
+    let cat = AVAudioSession.sharedInstance().category.rawValue.replacingOccurrences(of: "AVAudioSessionCategory", with: "")
+    return "abierto=\(micOpen) grabando=\(isRecording) reproduciendo=\(isPlaying) motor=\(engine?.isRunning ?? false) "
+      + "categoria=\(cat) entrada=\(micFormat) cuadros=\(micFrames)" + (micIssue.isEmpty ? "" : " problema=\(micIssue)")
+  }
+
   func initialize(with delegate: RTCAudioDeviceDelegate) -> Bool {
     self.delegate = delegate
     isInitialized = true
@@ -113,7 +125,11 @@ final class AudioOut: NSObject, RTCAudioDevice {
     let s = AVAudioSession.sharedInstance()
     let mic = capturing
     if mic {
-      try? s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP])
+      micFrames = 0
+      micIssue = ""
+      do { try s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP]) } catch {
+        micIssue = "categoria: \(error.localizedDescription)"
+      }
     } else {
       try? s.setCategory(.playback, mode: .default, options: [])
     }
@@ -142,6 +158,7 @@ final class AudioOut: NSObject, RTCAudioDevice {
       engine = e
     } catch {
       NSLog("[Enlace] audio: \(error)")
+      if mic { micIssue = "motor: \(error.localizedDescription)" }
     }
   }
 
@@ -149,14 +166,21 @@ final class AudioOut: NSObject, RTCAudioDevice {
   /// el PC se oiria a si mismo por el altavoz del iPad.
   private func listen(_ e: AVAudioEngine) {
     let input = e.inputNode
-    do { try input.setVoiceProcessingEnabled(true) } catch { NSLog("[Enlace] eco: \(error)") }
+    do { try input.setVoiceProcessingEnabled(true) } catch {
+      NSLog("[Enlace] eco: \(error)")
+      micIssue = "eco: \(error.localizedDescription)"
+    }
     let inFmt = input.outputFormat(forBus: 0)
+    micFormat = "\(Int(inFmt.sampleRate))Hz/\(inFmt.channelCount)ch"
     guard inFmt.sampleRate > 0, let want = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000, channels: 1, interleaved: true),
       let conv = AVAudioConverter(from: inFmt, to: want), let deliver = delegate?.deliverRecordedData
-    else { return }
+    else {
+      micIssue = "sin entrada utilizable (\(micFormat))"
+      return
+    }
     converter = conv
     let ratio = 48000 / inFmt.sampleRate
-    input.installTap(onBus: 0, bufferSize: 480, format: inFmt) { b, _ in
+    input.installTap(onBus: 0, bufferSize: 480, format: inFmt) { [weak self] b, _ in
       guard let out = AVAudioPCMBuffer(pcmFormat: want, frameCapacity: AVAudioFrameCount(Double(b.frameLength) * ratio) + 64) else { return }
       var fed = false
       var err: NSError?
@@ -169,10 +193,14 @@ final class AudioOut: NSObject, RTCAudioDevice {
         st.pointee = .haveData
         return b
       }
-      guard err == nil, out.frameLength > 0 else { return }
+      guard err == nil, out.frameLength > 0 else {
+        self?.micIssue = "conversion: \(err?.localizedDescription ?? "0 cuadros")"
+        return
+      }
       var flags = AudioUnitRenderActionFlags()
       var ts = AudioTimeStamp()
-      _ = deliver(&flags, &ts, 1, out.frameLength, out.audioBufferList, nil, nil)
+      let st = deliver(&flags, &ts, 1, out.frameLength, out.audioBufferList, nil, nil)
+      if st == noErr { self?.micFrames += Int(out.frameLength) } else { self?.micIssue = "WebRTC rechazo el audio (\(st))" }
     }
   }
 }

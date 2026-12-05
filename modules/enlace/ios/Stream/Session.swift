@@ -339,6 +339,9 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   }
 
   var micOpen: Bool { audio?.micOpen ?? false }
+  /// Si el iPad esta captando audio, y el detalle para el registro del PC.
+  var micFlowing: Bool { (audio?.micFrames ?? 0) > 0 }
+  var micDiagnosis: String { (audio?.micState ?? "sin audio") + " pista=\(micTrack?.isEnabled ?? false)" }
 
   func setMic(_ on: Bool) {
     audio?.micOpen = on
@@ -451,8 +454,11 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
 
   /// Un cuadro de la camara. Desde cualquier hilo. false = canal cerrado o
   /// con medio segundo de cuadros por salir: este se descarta.
+  /// Comparte la conexion con el mouse y el teclado: con mas de un cuadro
+  /// esperando se salta este, para que la entrada nunca haga cola detras de
+  /// imagenes (eso era el retraso del puntero con la camara abierta).
   func transmitCamera(_ jpeg: Data) -> Bool {
-    guard let c = cameraCh, c.readyState == .open, c.bufferedAmount < 512 * 1024 else { return false }
+    guard let c = cameraCh, c.readyState == .open, c.bufferedAmount < 32 * 1024 else { return false }
     return c.sendData(RTCDataBuffer(data: jpeg, isBinary: true))
   }
 

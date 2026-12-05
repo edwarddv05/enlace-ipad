@@ -399,7 +399,20 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
         self.session.setMic(true)
         self.hud.mic = true
         self.say("Micrófono abierto: en el PC es «CABLE Output».")
+        self.checkMic()
       }
+    }
+  }
+
+  /// Unos segundos despues: si el iPad no capta nada, se dice aqui y queda en
+  /// el registro del PC (moonlightweb-client.log) con el motivo.
+  private func checkMic() {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+      guard let self, !self.closed, self.session.micOpen else { return }
+      let flowing = self.session.micFlowing
+      let line = "[Enlace] microfono \(flowing ? "capta audio" : "SIN AUDIO"): \(self.session.micDiagnosis)"
+      Task { await self.session.api.log([line]) }
+      if !flowing { self.say("El micrófono del iPad no está dando audio. Quedó anotado en el PC para revisarlo.") }
     }
   }
 
@@ -630,34 +643,29 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
       stage.addGestureRecognizer(g)
       return g
     }
+    // Solo el puntero del trackpad o el mouse: el Apple Pencil cerca de la
+    // pantalla no mueve el del PC.
     let hover = UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:)))
+    hover.allowedTouchTypes = [UITouch.TouchType.indirectPointer.rawValue as NSNumber]
     stage.addGestureRecognizer(hover)
 
     let wheel = add(UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:))), [])
     wheel.allowedScrollTypesMask = .all
     wheel.maximumNumberOfTouches = 0
 
-    let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))
-    pinch.delegate = self
-    stage.addGestureRecognizer(pinch)
+    // Pellizco solo del trackpad: con los dedos en la pantalla no llega al PC.
+    let pinch = add(UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:))),
+                    [UITouch.TouchType.indirectPointer.rawValue as NSNumber])
+    _ = pinch
 
+    // La pantalla tactil no maneja el PC durante la transmision: ni clics, ni
+    // arrastres, ni rueda. Solo quedan los gestos de la app (tres dedos), que
+    // no se envian al PC.
     let menu = add(UITapGestureRecognizer(target: self, action: #selector(menuTap)), direct)
     menu.numberOfTouchesRequired = 3
     let up = add(UISwipeGestureRecognizer(target: self, action: #selector(swipedUp)), direct)
     up.direction = .up
     up.numberOfTouchesRequired = 3
-    let tap = add(UITapGestureRecognizer(target: self, action: #selector(tapped(_:))), direct)
-    let tap2 = add(UITapGestureRecognizer(target: self, action: #selector(tapped2(_:))), direct)
-    tap2.numberOfTouchesRequired = 2
-    let long = add(UILongPressGestureRecognizer(target: self, action: #selector(longPressed(_:))), direct)
-    let drag = add(UIPanGestureRecognizer(target: self, action: #selector(dragged(_:))), direct)
-    drag.maximumNumberOfTouches = 1
-    drag.allowedScrollTypesMask = []
-    let two = add(UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:))), direct)
-    two.minimumNumberOfTouches = 2
-    two.maximumNumberOfTouches = 2
-    two.allowedScrollTypesMask = []
-    _ = (tap, long)
   }
 
   func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith o: UIGestureRecognizer) -> Bool { false }
@@ -668,38 +676,6 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   }
 
   @objc private func menuTap() { toggleHud() }
-
-  @objc private func tapped(_ g: UITapGestureRecognizer) {
-    guard session.open else { return }
-    input.move(to: local(g.location(in: view)), in: videoRect.size)
-    input.click(1)
-  }
-
-  @objc private func tapped2(_ g: UITapGestureRecognizer) {
-    guard session.open else { return }
-    input.move(to: local(g.location(in: view)), in: videoRect.size)
-    input.click(3)
-  }
-
-  @objc private func longPressed(_ g: UILongPressGestureRecognizer) {
-    guard g.state == .began, session.open else { return }
-    input.move(to: local(g.location(in: view)), in: videoRect.size)
-    input.click(3)
-  }
-
-  @objc private func dragged(_ g: UIPanGestureRecognizer) {
-    guard session.open else { return }
-    let p = g.location(in: view), t = g.translation(in: view)
-    switch g.state {
-    case .began:
-      input.move(to: local(CGPoint(x: p.x - t.x, y: p.y - t.y)), in: videoRect.size)
-      input.button(1, true)
-      input.move(to: local(p), in: videoRect.size)
-    case .changed: input.move(to: local(p), in: videoRect.size)
-    case .ended, .cancelled, .failed: input.button(1, false)
-    default: break
-    }
-  }
 
   @objc private func pinched(_ g: UIPinchGestureRecognizer) {
     guard session.open else { return }

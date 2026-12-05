@@ -3,9 +3,10 @@ import CoreImage
 import ImageIO
 import UIKit
 
-/// La camara del iPad como webcam del PC: cuadros JPEG de 1280×720 a 30 fps,
-/// derechos segun como se sostiene el iPad. En el PC los escribe MoonlightWeb
-/// en la camara virtual de OBS ("OBS Virtual Camera").
+/// La camara del iPad como webcam del PC: cuadros JPEG de 960 px de lado
+/// mayor a 24 fps como mucho (unos 2 Mbps), derechos segun como se sostiene el
+/// iPad. En el PC los escribe MoonlightWeb en la camara virtual de OBS ("OBS
+/// Virtual Camera"), que los ajusta a 1280×720.
 final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
   /// En la cola de la camara: un cuadro listo.
   var onFrame: ((Data) -> Void)?
@@ -50,6 +51,9 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
       output.setSampleBufferDelegate(self, queue: queue)
       if session.canAddOutput(output) { session.addOutput(output) }
     }
+    // Solo video: la sesion de audio es del microfono y del sonido del PC
+    // (AudioOut), la camara no debe tocarla.
+    session.automaticallyConfiguresApplicationAudioSession = false
     // Con el iPad en Split View o Stage Manager la camara sigue, si iPadOS lo permite.
     if session.isMultitaskingCameraAccessSupported { session.isMultitaskingCameraAccessEnabled = true }
     session.commitConfiguration()
@@ -93,11 +97,24 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     c.videoRotationAngle = angle
   }
 
+  private static let maxSide: CGFloat = 960
+  private static let interval: CFTimeInterval = 1.0 / 24
+  /// Solo en la cola de la camara.
+  private var lastFrame: CFTimeInterval = 0
+
   func captureOutput(_ o: AVCaptureOutput, didOutput s: CMSampleBuffer, from c: AVCaptureConnection) {
     guard let px = CMSampleBufferGetImageBuffer(s), let onFrame else { return }
-    let image = CIImage(cvPixelBuffer: px)
+    let now = CACurrentMediaTime()
+    guard now - lastFrame >= Camera.interval - 0.004 else { return }
+    lastFrame = now
+    var image = CIImage(cvPixelBuffer: px)
+    let side = max(image.extent.width, image.extent.height)
+    if side > Camera.maxSide {
+      let k = Camera.maxSide / side
+      image = image.transformed(by: CGAffineTransform(scaleX: k, y: k))
+    }
     let key = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
-    guard let jpeg = context.jpegRepresentation(of: image, colorSpace: colorSpace, options: [key: 0.6]) else { return }
+    guard let jpeg = context.jpegRepresentation(of: image, colorSpace: colorSpace, options: [key: 0.5]) else { return }
     onFrame(jpeg)
   }
 }
