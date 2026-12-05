@@ -537,6 +537,11 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     ws?.cancel(with: .normalClosure, reason: nil)
     ws = nil
     send(["type": "cursormode", "composite": true, "cursorPx": 0])
+    // Los fps elegidos son constantes: sin esto el host de MoonlightWeb solo
+    // manda un cuadro cuando algo cambia en pantalla (30-45 fps con un video o
+    // el escritorio quieto). Con la pantalla quieta los cuadros repetidos son
+    // diminutos. Apollo hace lo mismo con su minimum_fps_target.
+    send(["type": "framefloor", "fps": config.fps])
     send(["type": "requestidr"])
     func every(_ s: Double, _ f: @escaping () -> Void) {
       let t = Timer(timeInterval: s, repeats: true) { _ in f() }
