@@ -134,6 +134,22 @@ async def ws(r):
     wins = {101: {'id': 101, 'title': 'Claude', 'app': 'Claude', 'exe': 'claude.exe'},
             102: {'id': 102, 'title': 'Sin título: Bloc de notas', 'app': 'Bloc de notas', 'exe': 'notepad.exe'}}
     opened = {}
+    # Y de MoonlightWeb: un video propio por ventana abierta, en su canal.
+    streams, nxt = {}, [16]
+
+    def sync_streams():
+        for i in list(streams):
+            if i not in opened:
+                streams.pop(i)['dc'].close()
+                wsend({'op': 'streamend', 'id': i})
+        for i in opened:
+            if i in streams: continue
+            ch = nxt[0]
+            nxt[0] += 1
+            dc = pc.createDataChannel(f'enlace-win-{ch}', negotiated=True, id=ch, ordered=True, maxPacketLifeTime=500)
+            streams[i] = {'dc': dc, 'id': 0, 'keys': 0}
+            wsend({'op': 'stream', 'id': i, 'channel': ch, 'w': 256, 'h': 256})
+            log('ventana', i, 'con video propio en el canal', ch)
 
     def wsend(o):
         if win.readyState == 'open': win.send(json.dumps(o))
@@ -145,6 +161,7 @@ async def ws(r):
             items.append({'id': i, 'title': wins[i]['title'], 'rect': [8, 8, round(w * k), round(h * k)], 'visible': True,
                           'popups': [], 'focused': n == len(opened) - 1})
         wsend({'op': 'layout', 'canvas': [256, 256], 'items': items})
+        sync_streams()
 
     @win.on('message')
     def wgot(m):
@@ -175,17 +192,23 @@ async def ws(r):
             opened.pop(i, None)
             wins.pop(i, None)
             wsend({'op': 'gone', 'id': i})
+        elif op == 'keyframe':
+            s = streams.get(i)
+            if s:
+                s['keys'] += 1
+                if s['keys'] == 1: log('OK la ventana', i, 'pide su cuadro clave')
+            else: log('FALLO cuadro clave de una ventana sin video', i)
         elif op == 'launch':
             wins[103] = {'id': 103, 'title': 'Calculadora', 'app': 'Calculadora', 'exe': 'calc.exe'}
             wsend({'op': 'appeared', 'window': dict(wins[103], open=False, minimized=False)})
 
-    def send(data, key):
+    def send(data, key, dc=vid, count=frames):
         n = -(-len(data) // 500)
         ts = int(time.time() * 1000) & 0xffffffff
         for i in range(n):
             c = data[i * 500:(i + 1) * 500]
-            vid.send(struct.pack('>IHHBII', frames['id'], i, n, 1 if key else 0, len(c), ts) + c)
-        frames['id'] += 1
+            dc.send(struct.pack('>IHHBII', count['id'], i, n, 1 if key else 0, len(c), ts) + c)
+        count['id'] += 1
 
     async def pump():
         while vid.readyState != 'open' or inp.readyState != 'open': await asyncio.sleep(.05)
@@ -193,8 +216,13 @@ async def ws(r):
         inp.send(json.dumps({'type': 'clipboardcaps', 'available': True}))
         inp.send(json.dumps({'type': 'windowscaps', 'available': True, 'channel': 8}))
         t0 = time.time()
+        tick = 0
         while vid.readyState == 'open':
             send(F420 if time.time() - t0 < 8 else F444, True)
+            tick += 1
+            if tick % 3 == 0:
+                for s in list(streams.values()):
+                    if s['dc'].readyState == 'open': send(F420, True, s['dc'], s)
             await asyncio.sleep(1 / 30)
         log('canal de video cerrado')
 

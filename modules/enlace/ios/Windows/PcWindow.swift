@@ -40,13 +40,17 @@ final class PcWindowSceneDelegate: UIResponder, UIWindowSceneDelegate {
   func stateRestorationActivity(for scene: UIScene) -> NSUserActivity? { nil }
 }
 
-/// Una ventana del PC: su recorte del lienzo, ajustado al tamaño de la
-/// ventana del iPad, con el mouse, el trackpad, el toque y el teclado.
+/// Una ventana del PC: su video propio (o, mientras no lo hay, su recorte del
+/// lienzo), ajustado al tamaño de la ventana del iPad, con el mouse, el
+/// trackpad, el toque y el teclado.
 final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegate, UIPointerInteractionDelegate {
   let id: Int64
   private let modal: Bool
   private let hub = WindowsHub.shared
   private var target: CanvasTarget?
+  /// El video propio de la ventana y su capa, debajo de la del lienzo.
+  private weak var video: WindowVideo?
+  private var own: CanvasTarget?
   private let stage = WindowStage()
   private let surface = UIView()
   private let placeholder = PlaceholderView()
@@ -178,15 +182,7 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
     let bottom = min(safe.maxY, kb > safe.minY ? kb : safe.maxY) - 12
     bar.frame = CGRect(x: (b.width - s.width) / 2, y: bottom - s.height, width: s.width, height: s.height)
     if modal { closeButton.frame = CGRect(x: safe.minX + 12, y: safe.minY + 8, width: 36, height: 36) }
-    if let t = target {
-      let scale = view.window?.screen.scale ?? 2
-      CATransaction.begin()
-      CATransaction.setDisableActions(true)
-      t.layer.frame = b
-      t.layer.contentsScale = scale
-      t.layer.drawableSize = CGSize(width: (b.width * scale).rounded(), height: (b.height * scale).rounded())
-      CATransaction.commit()
-    }
+    [target, own].compactMap { $0 }.forEach(fit)
     place()
     // El PC sigue el tamaño de la ventana del iPad, cuando deja de cambiar.
     let want = area.size
@@ -202,7 +198,36 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
     }
   }
 
+  private func fit(_ t: CanvasTarget) {
+    let b = view.bounds
+    let scale = view.window?.screen.scale ?? 2
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    t.layer.frame = b
+    t.layer.contentsScale = scale
+    t.layer.drawableSize = CGSize(width: (b.width * scale).rounded(), height: (b.height * scale).rounded())
+    CATransaction.commit()
+  }
+
   // MARK: - Lo que dice el hub
+
+  /// La ventana tiene (o perdio) su video propio, o llego su primer cuadro.
+  func videoChanged() {
+    let v = hub.videos[id]
+    if v !== video {
+      if let o = own { video?.renderer.remove(o) }
+      own?.layer.removeFromSuperlayer()
+      own = nil
+      video = v
+      if let v {
+        let o = v.renderer.makeTarget()
+        surface.layer.insertSublayer(o.layer, at: 0)
+        own = o
+        if isViewLoaded { fit(o) }
+      }
+    }
+    place()
+  }
 
   func hubChanged() {
     placeholder.info = hub.infos[id] ?? placeholder.info
@@ -260,6 +285,8 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
     glide = .zero
     target.map { hub.renderer?.remove($0) }
     target = nil
+    if let o = own { video?.renderer.remove(o) }
+    own = nil
     hub.detach(self)
   }
 
@@ -279,10 +306,13 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
   // MARK: - Recorte
 
   /// La ventana del PC encaja entera en la del iPad (sin deformarse); sus
-  /// menus y dialogos se dibujan encima, desplazados si se salen.
+  /// menus y dialogos se dibujan encima, desplazados si se salen. Con video
+  /// propio la ventana sale de el (con lo que tenga dentro); del lienzo solo
+  /// lo que se sale de ella.
   private func place() {
     guard let t = target, let l = layout, let r = hub.renderer else {
       if let t = target { hub.renderer?.update(t, regions: [], canvas: hub.canvas, size: view.bounds.size, visible: false) }
+      if let o = own { video?.renderer.update(o, regions: [], canvas: .zero, size: view.bounds.size, visible: false) }
       hits = []
       return
     }
@@ -306,7 +336,20 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
       regions.append(CanvasRegion(src: p, dst: CGRect(x: snap(d.minX), y: snap(d.minY), width: snap(d.width), height: snap(d.height))))
     }
     hits = regions.reversed()
-    r.update(t, regions: regions, canvas: hub.canvas, size: b.size, visible: shown && l.visible)
+    let on = shown && l.visible
+    if let v = video, let o = own, v.framed {
+      // El cuadro del video es la ventana entera: src en unidades del cuadro.
+      let unit = CGSize(width: 1, height: 1)
+      v.renderer.update(o, regions: [CanvasRegion(src: CGRect(origin: .zero, size: unit), dst: base)], canvas: unit, size: b.size, visible: on)
+      let inside = l.rect.insetBy(dx: -1, dy: -1)
+      let outside = regions.dropFirst().filter { !inside.contains($0.src) }
+      t.layer.isHidden = outside.isEmpty
+      r.update(t, regions: Array(outside), canvas: hub.canvas, size: b.size, visible: on && !outside.isEmpty)
+    } else {
+      if let o = own { video?.renderer.update(o, regions: [], canvas: .zero, size: b.size, visible: false) }
+      t.layer.isHidden = false
+      r.update(t, regions: regions, canvas: hub.canvas, size: b.size, visible: on)
+    }
   }
 
   /// Un punto de la ventana del iPad en pixeles del lienzo.

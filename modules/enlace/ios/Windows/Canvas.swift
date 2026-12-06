@@ -23,17 +23,19 @@ final class CanvasTarget {
     layer.device = device
     layer.pixelFormat = .bgra8Unorm
     layer.framebufferOnly = true
-    layer.isOpaque = true
+    // Transparente: la del lienzo va encima del video propio de la ventana y
+    // solo pinta sus menus; el fondo oscuro es el de la vista.
+    layer.isOpaque = false
     layer.maximumDrawableCount = 3
     layer.allowsNextDrawableTimeout = true
     layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
-    layer.backgroundColor = UIColor(white: 0.06, alpha: 1).cgColor
     layer.actions = ["bounds": NSNull(), "position": NSNull(), "contents": NSNull(), "contentsScale": NSNull()]
   }
 }
 
-/// Un solo video (la pantalla virtual del PC) para todas las ventanas: cada
-/// cuadro se dibuja en la capa de cada ventana visible, recortado.
+/// Un video para una o varias capas: el del lienzo (la pantalla virtual del
+/// PC) se dibuja recortado en la capa de cada ventana visible; el propio de
+/// una ventana, en la suya.
 final class CanvasRenderer: FrameSink {
   let device: MTLDevice
   private let queue: MTLCommandQueue
@@ -196,7 +198,7 @@ final class CanvasRenderer: FrameSink {
     let pass = MTLRenderPassDescriptor()
     pass.colorAttachments[0].texture = drawable.texture
     pass.colorAttachments[0].loadAction = .clear
-    pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.06, green: 0.06, blue: 0.065, alpha: 1)
+    pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
     pass.colorAttachments[0].storeAction = .store
     guard let e = cb.makeRenderCommandEncoder(descriptor: pass) else { return }
     e.setRenderPipelineState(pipeline)

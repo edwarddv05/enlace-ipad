@@ -509,6 +509,18 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     _ = transmit(m, on: c)
   }
 
+  /// El canal del video propio de una ventana (modo ventanas): negociado,
+  /// con el mismo trato que el del video principal.
+  func windowVideoChannel(_ channelId: Int) -> RTCDataChannel? {
+    guard let pc, !ended else { return nil }
+    let c = RTCDataChannelConfiguration()
+    c.isNegotiated = true
+    c.channelId = Int32(channelId)
+    c.isOrdered = true
+    c.maxPacketLifeTime = 500
+    return pc.dataChannel(forLabel: "enlace-win-\(channelId)", configuration: c)
+  }
+
   private func flushWindows() {
     guard let c = windowsCh, c.readyState == .open else { return }
     let q = windowsQueue

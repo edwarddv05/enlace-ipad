@@ -26,8 +26,10 @@ struct PcWindowLayout: Equatable {
   var focused: Bool
 }
 
-/// El modo ventanas: una sola transmision (el lienzo) y una escena de iPadOS
-/// por cada ventana del PC. Todo en el hilo principal.
+/// El modo ventanas: una transmision del lienzo (entrada, sonido y el recorte
+/// de reserva), un video propio por cada ventana abierta cuando el PC lo
+/// puede dar, y una escena de iPadOS por cada ventana del PC. Todo en el hilo
+/// principal.
 final class WindowsHub {
   static let shared = WindowsHub()
   static let activityType = "com.edwarddv05.enlace.window"
@@ -45,6 +47,8 @@ final class WindowsHub {
   private(set) var framed = false
   private(set) var layouts: [Int64: PcWindowLayout] = [:]
   private(set) var infos: [Int64: [String: Any]] = [:]
+  /// El video propio de cada ventana que lo tiene.
+  private(set) var videos: [Int64: WindowVideo] = [:]
   private var session: StreamSession?
   private var views: [Int64: Weak] = [:]
   private var listing: [[String: Any]] = []
@@ -148,6 +152,7 @@ final class WindowsHub {
     s.finish("user")
     ready = false
     layouts = [:]
+    endVideos()
     if !quiet {
       set("idle", "")
       closeAllScenes()
@@ -182,6 +187,7 @@ final class WindowsHub {
     input.releaseAll()
     watchCaps(false)
     session = nil
+    endVideos()
     if reason == "background" {
       set("paused", "En pausa mientras Enlace está en segundo plano.")
       return
@@ -204,6 +210,7 @@ final class WindowsHub {
   private func wentBackground() {
     guard connected else { return }
     session?.background(true)
+    videos.values.forEach { $0.background(true) }
     let w = DispatchWorkItem { [weak self] in
       guard let self, UIApplication.shared.applicationState == .background else { return }
       self.session?.finish("background")
@@ -218,6 +225,7 @@ final class WindowsHub {
     backgroundEnd = nil
     if connected {
       session?.background(false)
+      videos.values.forEach { $0.background(false) }
       return
     }
     // Volver a la app reabre las ventanas que seguian abiertas.
@@ -297,9 +305,28 @@ final class WindowsHub {
       }
       layouts = next
       for (id, w) in views { w.vc?.layoutChanged(next[id]) }
+    case "stream":
+      // MoonlightWeb manda esta ventana sola, en su propio canal.
+      let id = Self.id(m["id"])
+      guard let ch = (m["channel"] as? NSNumber)?.intValue, let c = session?.windowVideoChannel(ch),
+        let v = WindowVideo(id: id, channel: c)
+      else { break }
+      videos[id]?.end()
+      v.askKey = { [weak self, weak v] in
+        guard let self, let v, self.videos[id] === v else { return }
+        self.session?.sendWindows(["op": "keyframe", "id": NSNumber(value: id)])
+      }
+      v.onFirstFrame = { [weak self] in self?.views[id]?.vc?.videoChanged() }
+      videos[id] = v
+      views[id]?.vc?.videoChanged()
+    case "streamend", "streamfail":
+      let id = Self.id(m["id"])
+      if let why = m["why"] as? String { NSLog("[Enlace] ventana \(id) sin video propio: \(why)") }
+      endVideo(id)
     case "gone":
       let id = Self.id(m["id"])
       layouts[id] = nil
+      endVideo(id)
       emit?("onWindowsGone", ["id": NSNumber(value: id)])
       views[id]?.vc?.pcClosed()
     case "appeared":
@@ -312,6 +339,17 @@ final class WindowsHub {
       if m["about"] as? String == "open" { views.values.forEach { $0.vc?.hubChanged() } }
     default: break
     }
+  }
+
+  private func endVideo(_ id: Int64) {
+    guard let v = videos.removeValue(forKey: id) else { return }
+    v.end()
+    views[id]?.vc?.videoChanged()
+  }
+
+  private func endVideos() {
+    let ids = Array(videos.keys)
+    ids.forEach(endVideo)
   }
 
   // MARK: - Para la app
@@ -388,6 +426,7 @@ final class WindowsHub {
 
   func attach(_ vc: PcWindowViewController) {
     views[vc.id] = Weak(vc)
+    if videos[vc.id] != nil { vc.videoChanged() }
     announce()
     if ready { requestOpen(vc.id, size: vc.contentSize) }
   }
@@ -396,6 +435,7 @@ final class WindowsHub {
     guard views[vc.id]?.vc === vc || views[vc.id]?.vc == nil else { return }
     views[vc.id] = nil
     layouts[vc.id] = nil
+    endVideo(vc.id)
     if focused == vc.id {
       focused = 0
       input.releaseAll()
