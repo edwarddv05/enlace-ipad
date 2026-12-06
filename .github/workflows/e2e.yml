@@ -47,16 +47,25 @@ jobs:
           openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 200 -subj /CN=localhost \
             -addext subjectAltName=DNS:localhost -addext extendedKeyUsage=serverAuth 2>/dev/null
           v/bin/python -u ../e2e/host.py > host.log 2>&1 &
+          xcodebuild -version; xcrun simctl list runtimes | grep -i ios
+          # El iPad con el iOS mas nuevo: con uno anterior al de Xcode, el
+          # driver de Maestro no llega a arrancar.
           ID=$(xcrun simctl list devices available -j | python3 -c "
-          import json,sys
-          d=[x for v in json.load(sys.stdin)['devices'].values() for x in v if 'iPad Air' in x['name'] and '11' in x['name']]
+          import json,re,sys
+          v=lambda k: [int(n) for n in re.findall(r'\d+', k.split('iOS-')[-1])]
+          ds=json.load(sys.stdin)['devices']
+          d=[x for k in sorted((k for k in ds if 'iOS-' in k), key=v) for x in ds[k] if 'iPad Air' in x['name'] and '11' in x['name']]
           print(d[-1]['udid'])")
+          xcrun simctl list devices | grep "$ID"
           xcrun simctl boot "$ID" && xcrun simctl bootstatus "$ID" -b > /dev/null
           xcrun simctl keychain "$ID" add-root-cert cert.pem
           xcrun simctl install "$ID" ../app/Enlace.app
           (xcrun simctl spawn "$ID" log stream --style compact --predicate 'process == "Enlace"' > app.log 2>&1 &)
           curl -fsSL https://get.maestro.mobile.dev | MAESTRO_VERSION= bash > /dev/null
-          export PATH="$HOME/.maestro/bin:$PATH" MAESTRO_CLI_NO_ANALYTICS=1
+          export PATH="$HOME/.maestro/bin:$PATH" MAESTRO_CLI_NO_ANALYTICS=1 MAESTRO_DRIVER_STARTUP_TIMEOUT=600000
+          # Una captura sin Maestro, por si su driver no arranca.
+          xcrun simctl launch "$ID" com.edwarddv05.enlace && sleep 12 && xcrun simctl io "$ID" screenshot 0-inicio.png
+          xcrun simctl terminate "$ID" com.edwarddv05.enlace || true
           maestro --udid "$ID" test ../e2e/flow.yaml || echo FALLO flujo
           xcrun simctl io "$ID" screenshot fin.png
           maestro --udid "$ID" test ../e2e/ajustes.yaml || echo FALLO ajustes

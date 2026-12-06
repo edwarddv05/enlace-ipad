@@ -1,12 +1,9 @@
 import * as Haptics from 'expo-haptics';
-import { type ReactNode, useEffect, useState } from 'react';
-import { Pressable, type PressableProps, type StyleProp, type ViewStyle } from 'react-native';
+import { useEffect } from 'react';
+import { type ViewStyle } from 'react-native';
 import Animated, {
   cancelAnimation,
   FadeIn,
-  FadeInDown,
-  FadeOut,
-  LinearTransition,
   useAnimatedStyle,
   useReducedMotion,
   useSharedValue,
@@ -27,8 +24,6 @@ export const haptic = {
   warn: () => Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {}),
 };
 
-/** Entradas: cortas, con ease-out y apenas desplazadas. */
-export const enter = (i = 0) => FadeInDown.duration(340).delay(Math.min(i, 8) * 45).easing(ease.out);
 /**
  * Entrada para superficies de cristal: solo sube y crece (el cristal no admite
  * opacidad animada). Escalonada por posicion.
@@ -43,51 +38,6 @@ export const rise = (i = 0) => () => {
   };
 };
 export const appear = FadeIn.duration(220).easing(ease.out);
-export const vanish = FadeOut.duration(160).easing(ease.out);
-export const reflow = LinearTransition.duration(260).easing(ease.out);
-
-type ScaleProps = Omit<PressableProps, 'style' | 'children'> & {
-  style?: StyleProp<ViewStyle>;
-  children: ReactNode | ((s: { pressed: boolean }) => ReactNode);
-  /** Cuanto encoge al pulsar (0.97 por defecto, 0.92 en botones pequeños). */
-  scale?: number;
-};
-
-/**
- * Cualquier cosa pulsable: encoge al apoyar el dedo (no al soltar) y vuelve
- * con la misma curva. Se nota fisico sin retrasar la accion.
- */
-export function PressableScale({ style, children, scale = 0.97, onPressIn, onPressOut, disabled, ...rest }: ScaleProps) {
-  const [pressed, setPressed] = useState(false);
-  return (
-    <Pressable
-      {...rest}
-      disabled={disabled}
-      pressRetentionOffset={{ top: 20, bottom: 20, left: 20, right: 20 }}
-      onPressIn={(e) => {
-        setPressed(true);
-        onPressIn?.(e);
-      }}
-      onPressOut={(e) => {
-        setPressed(false);
-        onPressOut?.(e);
-      }}>
-      <Animated.View
-        style={[
-          style,
-          {
-            transform: [{ scale: pressed ? scale : 1 }],
-            opacity: disabled ? 0.45 : 1,
-            transitionProperty: ['transform', 'opacity'],
-            transitionDuration: pressed ? 110 : 220,
-            transitionTimingFunction: ease.cssOut,
-          },
-        ]}>
-        {typeof children === 'function' ? children({ pressed }) : children}
-      </Animated.View>
-    </Pressable>
-  );
-}
 
 /** Un punto que late mientras algo esta en curso (quieto con Reducir movimiento). */
 export function Pulse({ color, size = 8, active = true }: { color: ViewStyle['backgroundColor']; size?: number; active?: boolean }) {
