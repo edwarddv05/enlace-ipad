@@ -1,4 +1,5 @@
 import { router, Stack } from 'expo-router';
+import { useHeaderHeight } from 'expo-router/react-navigation';
 import { SymbolView, type SFSymbol } from 'expo-symbols';
 import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, AppState, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
@@ -84,15 +85,20 @@ export default function Home() {
 
   const windowsPc = win.hub.state !== 'idle' && win.hub.state !== 'error' ? pcs.find((p) => p.id === win.pcId) : undefined;
   const column = useColumn();
+  // El hueco de la barra se pone a mano: con el ajuste automatico, al cambiar
+  // de alto el contenido (al volver del modo ventanas) el desplazamiento se
+  // quedaba en 0 y el titulo acababa debajo de la barra de estado.
+  const top = useHeaderHeight();
 
   return (
     <>
       <Ambient />
       <ScrollView
         style={{ flex: 1 }}
-        contentInsetAdjustmentBehavior="automatic"
+        contentInsetAdjustmentBehavior="never"
+        scrollIndicatorInsets={{ top }}
         alwaysBounceVertical={false}
-        contentContainerStyle={s.page}>
+        contentContainerStyle={[s.page, { paddingTop: top + 4 }]}>
         <View style={[s.brand, { width: column }]} accessibilityRole="header" accessibilityLabel="Enlace">
           <Logo size={48} />
           <Text style={s.brandName}>Enlace</Text>
