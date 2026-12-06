@@ -73,6 +73,7 @@ static class Ventanas {
   [DllImport("user32")] static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
   [DllImport("user32")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
   [DllImport("user32")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEventProc f, uint pid, uint tid, uint flags);
+  [DllImport("user32")] static extern bool UnhookWinEvent(IntPtr hook);
   [DllImport("user32")] static extern bool DestroyIcon(IntPtr h);
   [DllImport("kernel32")] static extern uint GetCurrentThreadId();
   [DllImport("kernel32")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
@@ -124,6 +125,7 @@ static class Ventanas {
   static readonly System.Windows.Forms.Timer layoutTimer = new System.Windows.Forms.Timer();
   static readonly Dictionary<string, string> iconos = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
   static WinEventProc hookProc; // vivo mientras haya gancho
+  static readonly List<IntPtr> ganchos = new List<IntPtr>();
   const int Gap = 10;
   /// El tamano del lienzo que pide el iPad: ningun iPad tiene esa pantalla,
   /// asi se sabe ya al aparecer la pantalla virtual que es el modo ventanas.
@@ -138,10 +140,16 @@ static class Ventanas {
   public static void Start(Control owner) {
     ui = owner;
     layoutTimer.Interval = 33;
-    layoutTimer.Tick += (o, e) => { layoutTimer.Stop(); if (Activo) Layout(false); };
+    // En el contexto por monitor, como Tick: si no, el lienzo sale en pixeles
+    // virtualizados (3360x1890 a 175 %) y los marcos en fisicos, y el iPad
+    // recortaba de mas.
+    layoutTimer.Tick += (o, e) => {
+      layoutTimer.Stop();
+      if (!Activo) return;
+      var old = SetThreadDpiAwarenessContext(PerMonitorV2);
+      try { Layout(false); } finally { SetThreadDpiAwarenessContext(old); }
+    };
     hookProc = OnWinEvent;
-    SetWinEventHook(0x0003, 0x0017, IntPtr.Zero, hookProc, 0, 0, 0); // primer plano, menus, minimizar
-    SetWinEventHook(0x8000, 0x800C, IntPtr.Zero, hookProc, 0, 0, 0); // crear, mostrar, ocultar, mover, titulo
     var t = new Thread(Serve) { IsBackground = true, Name = "EnlaceVentanas" };
     t.Start();
   }
@@ -223,6 +231,7 @@ static class Ventanas {
     int s = Int(m, "scale");
     escala = s >= 100 && s <= 300 ? s : 200;
     Activo = true;
+    Enganchar(true);
     listoEnviado = false;
     ultimoLayout = "";
     Log("iPad conectado en modo ventanas, escala " + escala + "%");
@@ -262,7 +271,22 @@ static class Ventanas {
     } finally { SetThreadDpiAwarenessContext(old); }
     if (Activo) Log("iPad desconectado: ventanas devueltas");
     Activo = false;
+    Enganchar(false);
     listoEnviado = false;
+  }
+
+  /// Los avisos de ventanas de todo el sistema, solo con el iPad en modo
+  /// ventanas: incluyen cada movimiento del cursor, y sin el iPad sobran.
+  static void Enganchar(bool on) {
+    if (on == (ganchos.Count > 0)) return;
+    if (!on) {
+      foreach (var g in ganchos) UnhookWinEvent(g);
+      ganchos.Clear();
+      return;
+    }
+    ganchos.Add(SetWinEventHook(0x0003, 0x0017, IntPtr.Zero, hookProc, 0, 0, 0)); // primer plano, menus, minimizar
+    ganchos.Add(SetWinEventHook(0x8000, 0x800C, IntPtr.Zero, hookProc, 0, 0, 0)); // crear, mostrar, ocultar, mover, titulo
+    ganchos.RemoveAll(g => g == IntPtr.Zero);
   }
 
   // ---- Ventanas ----

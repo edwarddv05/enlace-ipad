@@ -2,10 +2,10 @@ appId: com.edwarddv05.enlace
 ---
 - launchApp
 - takeScreenshot: 1-vacio
-- tapOn: "Añadir PC"
-- tapOn: "Dirección"
+- tapOn: {text: "Añadir PC", index: 0}
+- tapOn: "Dirección.*"
 - inputText: "localhost:8443"
-- tapOn: "PIN"
+- tapOn: "PIN.*"
 - inputText: "1234"
 - takeScreenshot: 2-formulario
 - tapOn: "Emparejar"

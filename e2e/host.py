@@ -115,6 +115,7 @@ async def ws(r):
     pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
     vid = pc.createDataChannel('video', negotiated=True, id=0, ordered=True, maxPacketLifeTime=500)
     inp = pc.createDataChannel('input', negotiated=True, id=2, ordered=True)
+    win = pc.createDataChannel('windows', negotiated=True, id=8, ordered=True)
     pc.addTrack(AudioStreamTrack())
     frames = {'key': True, 'id': 0}
 
@@ -129,6 +130,55 @@ async def ws(r):
             if st['counts'][t] % 10 == 1: log('msg', m)
         else: log('msg', m)
 
+    # Modo ventanas: hace de EnlacePC. El lienzo es el cuadro de prueba (256x256).
+    wins = {101: {'id': 101, 'title': 'Claude', 'app': 'Claude', 'exe': 'claude.exe'},
+            102: {'id': 102, 'title': 'Sin título: Bloc de notas', 'app': 'Bloc de notas', 'exe': 'notepad.exe'}}
+    opened = {}
+
+    def wsend(o):
+        if win.readyState == 'open': win.send(json.dumps(o))
+
+    def layout():
+        items = []
+        for n, (i, (w, h)) in enumerate(opened.items()):
+            k = min(240 / w, 240 / h)  # la ventana del PC toma la forma de la del iPad
+            items.append({'id': i, 'title': wins[i]['title'], 'rect': [8, 8, round(w * k), round(h * k)], 'visible': True,
+                          'popups': [], 'focused': n == len(opened) - 1})
+        wsend({'op': 'layout', 'canvas': [256, 256], 'items': items})
+
+    @win.on('message')
+    def wgot(m):
+        o = json.loads(m)
+        op, i = o.get('op'), o.get('id')
+        log('win', m[:160])
+        if op == 'hello':
+            log('OK' if 100 <= o.get('scale', 0) <= 300 else 'FALLO', 'escala de ventanas', o.get('scale'))
+            wsend({'op': 'ready', 'canvas': [256, 256], 'work': [0, 0, 256, 240], 'scale': o.get('scale')})
+        elif op == 'list':
+            for n, w in enumerate(wins.values()):
+                wsend({'op': 'window', 'window': dict(w, open=w['id'] in opened, minimized=False), 'index': n})
+            wsend({'op': 'listend', 'count': len(wins)})
+        elif op == 'apps':
+            wsend({'op': 'apps', 'apps': [{'name': 'Bloc de notas', 'path': r'C:\Windows\notepad.exe'},
+                                          {'name': 'Calculadora', 'path': r'C:\Windows\calc.exe'}], 'done': True})
+        elif op in ('open', 'resize'):
+            w, h = o.get('w', 0), o.get('h', 0)
+            log('OK' if i in wins and 200 <= w <= 3000 and 150 <= h <= 3000 else 'FALLO', op, i, w, 'x', h)
+            opened[i] = (w, h)
+            layout()
+        elif op == 'close':
+            opened.pop(i, None)
+            layout()
+        elif op in ('show', 'focus'):
+            layout()
+        elif op == 'quit':
+            opened.pop(i, None)
+            wins.pop(i, None)
+            wsend({'op': 'gone', 'id': i})
+        elif op == 'launch':
+            wins[103] = {'id': 103, 'title': 'Calculadora', 'app': 'Calculadora', 'exe': 'calc.exe'}
+            wsend({'op': 'appeared', 'window': dict(wins[103], open=False, minimized=False)})
+
     def send(data, key):
         n = -(-len(data) // 500)
         ts = int(time.time() * 1000) & 0xffffffff
@@ -141,6 +191,7 @@ async def ws(r):
         while vid.readyState != 'open' or inp.readyState != 'open': await asyncio.sleep(.05)
         log('OK canales abiertos')
         inp.send(json.dumps({'type': 'clipboardcaps', 'available': True}))
+        inp.send(json.dumps({'type': 'windowscaps', 'available': True, 'channel': 8}))
         t0 = time.time()
         while vid.readyState == 'open':
             send(F420 if time.time() - t0 < 8 else F444, True)

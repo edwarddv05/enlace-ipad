@@ -1,0 +1,20 @@
+appId: com.edwarddv05.enlace
+---
+- launchApp:
+    stopApp: true
+- extendedWaitUntil: {visible: "Ventanas.*", timeout: 20000}
+- takeScreenshot: 12-inicio
+- tapOn: "Ventanas.*"
+- extendedWaitUntil: {visible: "Claude.*", timeout: 40000}
+- waitForAnimationToEnd: {timeout: 3000}
+- takeScreenshot: 13-ventanas
+- tapOn: "Programas"
+- extendedWaitUntil: {visible: "Abrir Calculadora", timeout: 15000}
+- takeScreenshot: 14-programas
+- tapOn: "Ventanas abiertas"
+- tapOn: "Claude.*"
+- waitForAnimationToEnd: {timeout: 8000}
+- takeScreenshot: 15-ventana-claude
+- tapOn: {point: "50%,50%"}
+- waitForAnimationToEnd: {timeout: 3000}
+- takeScreenshot: 16-ventana-toque

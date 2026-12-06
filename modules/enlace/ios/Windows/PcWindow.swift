@@ -71,7 +71,19 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
   private var resizeWork: DispatchWorkItem?
   private var sentSize = CGSize.zero
   private var indirectButtons = 0
-  private var glide = CGPoint.zero
+  /// La inercia del scroll; el reloj de pantalla solo corre mientras dura.
+  private var glide = CGPoint.zero {
+    didSet {
+      if glide == .zero {
+        link?.invalidate()
+        link = nil
+      } else if link == nil {
+        let l = CADisplayLink(target: LinkProxy(self), selector: #selector(LinkProxy.tick(_:)))
+        l.add(to: .main, forMode: .common)
+        link = l
+      }
+    }
+  }
   private var glideTime: CFTimeInterval = 0
   private var link: CADisplayLink?
   private var touchScrolling = false
@@ -85,13 +97,23 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
 
   required init?(coder: NSCoder) { fatalError() }
 
-  /// Lo que la ventana del PC debe medir: el espacio de la ventana del iPad.
+  /// Lo que la ventana del PC debe medir: el espacio libre de la ventana del iPad.
   var contentSize: CGSize {
-    let b = view.bounds.size
-    return b.width > 0 ? b : (view.window?.windowScene?.coordinateSpace.bounds.size ?? CGSize(width: 900, height: 640))
+    let a = area.size
+    return a.width > 0 ? a : (view.window?.windowScene?.coordinateSpace.bounds.size ?? CGSize(width: 900, height: 640))
+  }
+
+  /// Donde se dibuja la ventana del PC: lejos de la barra de estado y de los
+  /// controles de ventana de iPadOS (cerrar, minimizar), que la tapaban.
+  private var area: CGRect {
+    let b = view.bounds
+    var a = view.safeAreaLayoutGuide.layoutFrame
+    if #available(iOS 26.0, *) { a = view.layoutGuide(for: .safeArea(cornerAdaptation: .vertical)).layoutFrame }
+    return a.width > 0 && a.height > 0 ? a : b
   }
 
   override var prefersHomeIndicatorAutoHidden: Bool { true }
+  override var prefersStatusBarHidden: Bool { true }
 
   override func viewDidLoad() {
     super.viewDidLoad()
@@ -127,9 +149,6 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
     bar.alpha = 0
     stage.addInteraction(UIPointerInteraction(delegate: self))
     gestures()
-    let l = CADisplayLink(target: self, selector: #selector(tick(_:)))
-    l.add(to: .main, forMode: .common)
-    link = l
     let c = NotificationCenter.default
     observers.append(c.addObserver(forName: .GCKeyboardDidConnect, object: nil, queue: .main) { [weak self] _ in self?.showBar(false) })
     hubChanged()
@@ -170,11 +189,12 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
     }
     place()
     // El PC sigue el tamaño de la ventana del iPad, cuando deja de cambiar.
-    if b.size != sentSize, b.width > 0 {
+    let want = area.size
+    if want != sentSize, want.width > 0 {
       resizeWork?.cancel()
       let w = DispatchWorkItem { [weak self] in
         guard let self else { return }
-        self.sentSize = self.view.bounds.size
+        self.sentSize = self.area.size
         self.hub.resized(self.id, to: self.sentSize)
       }
       resizeWork = w
@@ -237,6 +257,7 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
   }
 
   func sceneGone() {
+    glide = .zero
     target.map { hub.renderer?.remove($0) }
     target = nil
     hub.detach(self)
@@ -265,23 +286,23 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
       hits = []
       return
     }
-    let b = view.bounds
-    guard b.width > 0, l.rect.width > 0, l.rect.height > 0 else { return }
-    let k = min(b.width / l.rect.width, b.height / l.rect.height)
+    let b = view.bounds, a = area
+    guard a.width > 0, l.rect.width > 0, l.rect.height > 0 else { return }
+    let k = min(a.width / l.rect.width, a.height / l.rect.height)
     let scale = view.window?.screen.scale ?? 2
     func snap(_ v: CGFloat) -> CGFloat { (v * scale).rounded() / scale }
     let base = CGRect(
-      x: snap((b.width - l.rect.width * k) / 2), y: snap((b.height - l.rect.height * k) / 2),
+      x: snap(a.minX + (a.width - l.rect.width * k) / 2), y: snap(a.minY + (a.height - l.rect.height * k) / 2),
       width: snap(l.rect.width * k), height: snap(l.rect.height * k))
     var regions = [CanvasRegion(src: l.rect, dst: base)]
     for p in l.popups {
       // Fuera de la ventana: se mete dentro, a la misma escala si cabe.
       var kk = k
-      if p.width * kk > b.width || p.height * kk > b.height { kk = min(b.width / p.width, b.height / p.height) }
+      if p.width * kk > a.width || p.height * kk > a.height { kk = min(a.width / p.width, a.height / p.height) }
       var d = CGRect(
         x: base.minX + (p.minX - l.rect.minX) * k, y: base.minY + (p.minY - l.rect.minY) * k, width: p.width * kk, height: p.height * kk)
-      d.origin.x = min(max(d.minX, 0), b.width - d.width)
-      d.origin.y = min(max(d.minY, 0), b.height - d.height)
+      d.origin.x = min(max(d.minX, a.minX), a.maxX - d.width)
+      d.origin.y = min(max(d.minY, a.minY), a.maxY - d.height)
       regions.append(CanvasRegion(src: p, dst: CGRect(x: snap(d.minX), y: snap(d.minY), width: snap(d.width), height: snap(d.height))))
     }
     hits = regions.reversed()
@@ -441,7 +462,7 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
     hub.input.wheel(x: -Double(p.x) * k, y: Double(p.y) * k)
   }
 
-  @objc private func tick(_ l: CADisplayLink) {
+  @objc fileprivate func tick(_ l: CADisplayLink) {
     guard glide != .zero else { return }
     let now = CACurrentMediaTime(), dt = min(now - glideTime, 0.05)
     glideTime = now
@@ -757,5 +778,15 @@ final class TouchBar: UIView {
     let s = stack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
     stack.frame = CGRect(x: (bounds.width - s.width) / 2, y: (bounds.height - s.height) / 2, width: s.width, height: s.height)
     layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: 26).cgPath
+  }
+}
+
+/// El reloj de pantalla retiene a su objetivo: este intermediario no retiene
+/// la ventana, asi que al cerrarla no queda nada corriendo.
+@MainActor private final class LinkProxy {
+  weak var owner: PcWindowViewController?
+  init(_ o: PcWindowViewController) { owner = o }
+  @objc func tick(_ l: CADisplayLink) {
+    if let o = owner { o.tick(l) } else { l.invalidate() }
   }
 }
