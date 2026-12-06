@@ -13,6 +13,8 @@ export type Settings = {
   sensitivity: number;
   naturalScroll: boolean;
   stats: boolean;
+  /** Modo ventanas: pixeles del PC por punto del iPad, en %. */
+  windowScale: number;
 };
 type State = { ready: boolean; version: number; pcs: Pc[]; settings: Settings; probe: (Probe & { os: string }) | null };
 
@@ -24,7 +26,7 @@ let state: State = {
   ready: false,
   version: VERSION,
   pcs: [],
-  settings: { fps: 0, mbps: 100, transport: 'auto', color: 'auto', capture: true, sensitivity: 1, naturalScroll: true, stats: false },
+  settings: { fps: 0, mbps: 100, transport: 'auto', color: 'auto', capture: true, sensitivity: 1, naturalScroll: true, stats: false, windowScale: 200 },
   probe: null,
 };
 const listeners = new Set<() => void>();

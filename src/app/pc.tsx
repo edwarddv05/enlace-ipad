@@ -1,91 +1,98 @@
 import { router, Stack, useLocalSearchParams } from 'expo-router';
-import { type ComponentRef, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, type TextInputProps } from 'react-native';
+import { SymbolView } from 'expo-symbols';
+import { useState } from 'react';
+import { Alert, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
+import Animated from 'react-native-reanimated';
 
-import Enlace from '../../modules/enlace';
+import Enlace, { type Transmission } from '../../modules/enlace';
 import { errorText, withCertificate } from '../lib/connect';
+import { enter, haptic } from '../lib/motion';
 import { get, removePc, savePc } from '../lib/store';
-import { closeButton, color, Row, Section } from '../lib/ui';
-
-function Field({ label, ...props }: { label: string } & TextInputProps) {
-  const input = useRef<ComponentRef<typeof TextInput>>(null);
-  return (
-    <Pressable accessible={false} style={s.field} onPress={() => input.current?.focus()}>
-      <Text style={s.label}>{label}</Text>
-      <TextInput
-        ref={input}
-        accessibilityLabel={label}
-        autoCapitalize="none"
-        autoCorrect={false}
-        spellCheck={false}
-        clearButtonMode="while-editing"
-        placeholderTextColor={color.third}
-        style={s.input}
-        {...props}
-      />
-    </Pressable>
-  );
-}
+import { color, rounded } from '../lib/theme';
+import { Banner, Button, Choice, closeButton, Field, Row, Section } from '../lib/ui';
 
 const clean = (u: string) => {
   const t = u.trim().replace(/\/+$/, '');
   return t && !t.includes('://') ? 'https://' + t : t;
 };
 
+const transmissions: { label: string; value: Transmission }[] = [
+  { label: 'Automática', value: 'auto' },
+  { label: 'Apollo', value: 'apollo' },
+  { label: 'MoonlightWeb', value: 'moonlightweb' },
+];
+
+/**
+ * Emparejar o editar un PC. Todo es un borrador local: al PC solo se le
+ * pregunta al pulsar Guardar, y solo si cambio algo que lo necesita.
+ */
 export default function PcForm() {
   const params = useLocalSearchParams<{ id?: string; pin?: string }>();
   const pc = get().pcs.find((p) => p.id === params.id);
   const [name, setName] = useState(pc?.name ?? '');
   const [url, setUrl] = useState(pc?.url ?? '');
   const [pin, setPin] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [transmission, setTransmission] = useState<Transmission>(pc?.transmission ?? 'auto');
+  const [busy, setBusy] = useState<'' | 'save' | 'apps'>('');
   const [error, setError] = useState('');
 
   const address = clean(url);
   const moved = address !== (pc?.url ?? '');
   const needsPin = !pc || moved || params.pin === '1';
-  const changed = moved || pin.trim() !== '' || name.trim() !== (pc?.name ?? '');
+  const newTransmission = transmission !== (pc?.transmission ?? 'auto');
+  const changed = moved || pin.trim() !== '' || name.trim() !== (pc?.name ?? '') || newTransmission;
   const valid = /^https:\/\/[^\s/]+$/.test(address) && (!needsPin || pin.trim() !== '');
+
+  const fail = (e: unknown) => {
+    haptic.error();
+    setError(errorText(e));
+  };
 
   const save = async () => {
     if (busy || !valid || !changed) return;
     const title = name.trim() || pc?.name || 'Mi PC';
     // Solo cambio el nombre: no hace falta preguntarle nada al PC.
-    if (pc && !pin.trim() && !moved) {
+    if (pc && !pin.trim() && !moved && !newTransmission) {
       savePc({ ...pc, name: title });
+      haptic.success();
       return router.back();
     }
-    setBusy(true);
+    setBusy('save');
     setError('');
     try {
-      const device = Platform.OS === 'ios' && Platform.isPad ? 'iPad (Enlace)' : 'iPhone (Enlace)';
-      const hostId = await withCertificate(address, () => Enlace.pair(address, pin.trim(), device));
-      const transmission = pc?.transmission ?? 'auto';
+      let hostId = pc?.hostId ?? '';
+      if (!pc || pin.trim() || moved) {
+        const device = Platform.OS === 'ios' && Platform.isPad ? 'iPad (Enlace)' : 'iPhone (Enlace)';
+        hostId = await withCertificate(address, () => Enlace.pair(address, pin.trim(), device));
+      }
       const apps = await Enlace.apps(address, transmission);
       savePc({ id: pc?.id ?? String(Date.now()), name: title, url: address, hostId, apps, transmission });
+      haptic.success();
       router.back();
     } catch (e) {
-      setError(errorText(e));
+      fail(e);
     } finally {
-      setBusy(false);
+      setBusy('');
     }
   };
 
   const refresh = async () => {
-    if (!pc) return;
-    setBusy(true);
+    if (!pc || busy) return;
+    setBusy('apps');
     setError('');
     try {
       savePc({ ...pc, apps: await Enlace.apps(pc.url, pc.transmission ?? 'auto') });
+      haptic.success();
       router.back();
     } catch (e) {
-      setError(errorText(e));
+      fail(e);
     } finally {
-      setBusy(false);
+      setBusy('');
     }
   };
 
-  const forget = () =>
+  const forget = () => {
+    haptic.warn();
     Alert.alert('¿Olvidar este PC?', 'Para volver a usarlo necesitarás el PIN.', [
       { text: 'Cancelar', style: 'cancel' },
       {
@@ -94,12 +101,13 @@ export default function PcForm() {
         onPress: async () => {
           if (!pc) return;
           const shared = get().pcs.some((p) => p.id !== pc.id && p.hostId === pc.hostId);
-          await Enlace.forget(pc.url, shared ? '' : pc.hostId);
+          await Enlace.forget(pc.url, shared ? '' : pc.hostId).catch(() => {});
           removePc(pc.id);
           router.back();
         },
       },
     ]);
+  };
 
   return (
     <>
@@ -109,43 +117,56 @@ export default function PcForm() {
         contentInsetAdjustmentBehavior="automatic"
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={s.page}>
+        {!pc ? (
+          <Animated.View entering={enter()} style={s.intro}>
+            <View style={s.introIcon}>
+              <SymbolView name="link" size={30} weight="semibold" tintColor="white" />
+            </View>
+            <Text style={s.introTitle}>Empareja tu PC</Text>
+            <Text style={s.introText}>Abre MoonlightWeb en el PC: ahí verás la dirección y un PIN de un solo uso.</Text>
+          </Animated.View>
+        ) : null}
+
         <Section footer={moved && pc ? 'Al cambiar la dirección hace falta el PIN otra vez.' : undefined}>
           <Field
             label="Dirección"
+            icon="globe"
             value={url}
             onChangeText={setUrl}
-            placeholder="enlace.yuleisiyelder.com"
+            placeholder="enlace.midominio.com"
             keyboardType="url"
+            textContentType="URL"
             autoFocus={!pc}
           />
           <Field
             label="PIN"
+            icon="number"
             value={pin}
             onChangeText={setPin}
             placeholder={needsPin ? 'El que muestra el PC' : 'Sin cambios'}
+            keyboardType="number-pad"
             autoFocus={params.pin === '1'}
             onSubmitEditing={save}
           />
-          <Field label="Nombre" value={name} onChangeText={setName} placeholder="Mi PC" onSubmitEditing={save} />
+          <Field label="Nombre" icon="character.cursor.ibeam" value={name} onChangeText={setName} placeholder="Mi PC" autoCapitalize="words" onSubmitEditing={save} />
         </Section>
-        {error ? (
-          <Text accessibilityRole="alert" style={s.error}>
-            {error}
-          </Text>
-        ) : null}
-        <Section>
-          <Row
-            title={busy ? 'Conectando…' : pc ? 'Guardar' : 'Emparejar'}
-            accent
-            disabled={busy || !valid || !changed}
-            onPress={save}
-            right={busy ? <ActivityIndicator /> : null}
-          />
+
+        <Section
+          title="Transmisión"
+          footer="Automática prueba MoonlightWeb y luego Apollo. El modo ventanas necesita MoonlightWeb. Se aplica al guardar.">
+          <Choice value={transmission} options={transmissions} disabled={!!busy} onChange={setTransmission} />
         </Section>
+
+        {error ? <Banner text={error} /> : null}
+
+        <View style={s.actions}>
+          <Button title={busy === 'save' ? 'Conectando…' : pc ? 'Guardar' : 'Emparejar'} busy={busy === 'save'} disabled={!!busy || !valid || !changed} onPress={save} />
+        </View>
+
         {pc ? (
           <Section>
-            <Row title="Actualizar lista de aplicaciones" accent disabled={busy || moved} onPress={refresh} />
-            <Row title="Olvidar este PC" destructive disabled={busy} onPress={forget} />
+            <Row title="Actualizar aplicaciones" icon="arrow.clockwise" busy={busy === 'apps'} disabled={!!busy || moved} onPress={refresh} />
+            <Row title="Olvidar este PC" icon="trash" destructive disabled={!!busy} onPress={forget} />
           </Section>
         ) : null}
       </ScrollView>
@@ -154,9 +175,20 @@ export default function PcForm() {
 }
 
 const s = StyleSheet.create({
-  page: { padding: 20, gap: 24 },
-  field: { minHeight: 52, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, gap: 12 },
-  label: { color: color.label, fontSize: 17, width: 96 },
-  input: { flex: 1, color: color.label, fontSize: 17, paddingVertical: 12 },
-  error: { color: color.red, fontSize: 15, lineHeight: 20, maxWidth: 640, width: '100%', alignSelf: 'center', paddingHorizontal: 16 },
+  page: { padding: 20, paddingBottom: 40, gap: 24 },
+  intro: { alignItems: 'center', gap: 8, paddingVertical: 8 },
+  introIcon: {
+    width: 64,
+    height: 64,
+    borderRadius: 20,
+    borderCurve: 'continuous',
+    backgroundColor: color.tint,
+    alignItems: 'center',
+    justifyContent: 'center',
+    boxShadow: '0 8px 20px rgba(10, 132, 255, 0.3)',
+    marginBottom: 6,
+  },
+  introTitle: { color: color.label, fontSize: 24, fontWeight: '800', fontFamily: rounded },
+  introText: { color: color.second, fontSize: 15, lineHeight: 21, textAlign: 'center', maxWidth: 420 },
+  actions: { width: '100%', maxWidth: 680, alignSelf: 'center' },
 });

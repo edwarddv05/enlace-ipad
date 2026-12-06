@@ -599,7 +599,7 @@ index 928e7d7..930694d 100644
  
      switch (read.kind) {
 diff --git a/backend/src/streaming/DataChannelRelay.cpp b/backend/src/streaming/DataChannelRelay.cpp
-index 426b2ad..99f99a2 100644
+index 426b2ad..39b23e1 100644
 --- a/backend/src/streaming/DataChannelRelay.cpp
 +++ b/backend/src/streaming/DataChannelRelay.cpp
 @@ -17,8 +17,22 @@
@@ -625,7 +625,7 @@ index 426b2ad..99f99a2 100644
  #include "InputActivity.h"
  #include "InputMessageCodec.h"
  #include "PacketMarking.h"
-@@ -59,6 +73,19 @@ extern "C" {
+@@ -59,6 +73,20 @@ extern "C" {
  #include <random>
  #include <cstring>
  
@@ -640,12 +640,13 @@ index 426b2ad..99f99a2 100644
 +#include <wtsapi32.h>
 +#include <aclapi.h>
 +#include "EnlaceCamera.h"
++#include "EnlaceWindows.h"
 +#endif
 +
  // ============================================================================
  // HEVC VPS/SPS patching helpers
  // Chrome Windows HEVC decoder may produce a black frame from the initial
-@@ -470,6 +497,232 @@ static bool patchHevcKeyframe(QByteArray& data)
+@@ -470,6 +498,232 @@ static bool patchHevcKeyframe(QByteArray& data)
  
  // ============================================================================
  
@@ -878,7 +879,7 @@ index 426b2ad..99f99a2 100644
  DataChannelRelay::DataChannelRelay(IMediaEngine* engine, QObject* parent)
      : RelayBase(parent)
      , m_Shim(engine)
-@@ -1401,13 +1654,39 @@ void DataChannelRelay::createDataChannels()
+@@ -1401,13 +1655,49 @@ void DataChannelRelay::createDataChannels()
              if (m_ClipboardEnabled) {
                  // Advertise clipboard sync, then push the current host
                  // clipboard once so copy-before-connect pastes locally.
@@ -901,6 +902,16 @@ index 426b2ad..99f99a2 100644
              }
  
 +#ifdef Q_OS_WIN
++            // Enlace: the windows mode is there (EnlacePC answers the rest).
++            if (m_WindowsDc) {
++                const QJsonObject win{{QStringLiteral("type"), QStringLiteral("windowscaps")},
++                                      {QStringLiteral("available"), true},
++                                      {QStringLiteral("channel"), kWindowsChannelId}};
++                try {
++                    m_InputDc->send(QJsonDocument(win).toJson(QJsonDocument::Compact).toStdString());
++                } catch (const std::exception&) {}
++            }
++
 +            // Enlace: whether the iPad's camera can be this PC's webcam.
 +            if (m_CameraDc) {
 +                const bool obs = enlace::ObsCameraQueue::installed();
@@ -920,7 +931,7 @@ index 426b2ad..99f99a2 100644
              // Whether this host recreates WebHID devices: the page sends the
              // devices it was asked to from this answer.
              sendHidCaps();
-@@ -1454,6 +1733,91 @@ void DataChannelRelay::createDataChannels()
+@@ -1454,6 +1744,130 @@ void DataChannelRelay::createDataChannels()
          });
      }
  
@@ -1009,10 +1020,49 @@ index 426b2ad..99f99a2 100644
 +    }
 +#endif
 +
++    // --- Windows DataChannel (Enlace: each PC window as an iPad window) ---
++    // Ordered and reliable: window moves and their answers must not be lost
++    // or reordered. Only for the owner's unrestricted session, and only
++    // carried: EnlacePC, in the user's session, does the moving.
++#ifdef Q_OS_WIN
++    if (m_ClipboardEnabled && m_InputPolicy.unrestricted()) {
++        rtc::DataChannelInit windowsConfig;
++        windowsConfig.negotiated = true;
++        windowsConfig.id = kWindowsChannelId;
++        m_WindowsDc = m_Pc->createDataChannel("windows", windowsConfig);
++        if (m_WindowsDc) {
++            const std::weak_ptr<rtc::DataChannel> weak = m_WindowsDc;
++            m_WindowsDc->onMessage([this, weak](const std::variant<rtc::binary, rtc::string>& msg) {
++                const auto* text = std::get_if<rtc::string>(&msg);
++                if (!text || text->empty() || text->size() > (1u << 20) || m_Stopping.load()) return;
++                std::lock_guard<std::mutex> lk(m_WindowsMutex);
++                if (!m_WindowsPipe) {
++                    auto reply = [weak](const std::string& line) {
++                        const auto dc = weak.lock();
++                        if (!dc || !dc->isOpen()) return;
++                        try {
++                            dc->send(line);
++                        } catch (const std::exception&) {}
++                    };
++                    m_WindowsPipe = std::make_unique<enlace::WindowsPipe>(reply, [reply](const std::string& why) {
++                        const QJsonObject o{{QStringLiteral("type"), QStringLiteral("win")},
++                                            {QStringLiteral("op"), QStringLiteral("unavailable")},
++                                            {QStringLiteral("why"), QString::fromStdString(why)}};
++                        qWarning() << "[Windows]" << QString::fromStdString(why);
++                        reply(QJsonDocument(o).toJson(QJsonDocument::Compact).toStdString());
++                    });
++                    qInfo() << "[Windows] the iPad opened the windows mode";
++                }
++                m_WindowsPipe->send(*text);
++            });
++        }
++    }
++#endif
++
      // --- HID DataChannel (the HID passthrough's input reports, plan P2) ---
      // Unordered and never retransmitted: each report carries the device's
      // whole state, so the next one repairs a loss, and the page sends an
-@@ -1949,6 +2313,10 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
+@@ -1949,6 +2363,10 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
      if (!InputMsg::allowed(type, m_InputPolicy)) return;
      // Somebody using the stream, for a booth's idle take-over (InputActivity).
      InputActivity::noteIfActivity(type);
@@ -1023,13 +1073,19 @@ index 426b2ad..99f99a2 100644
  
      // A message the client stamped (the click → flag probe, the uplink bench)
      // is answered once handled, whatever its type: when it arrived, and, by the
-@@ -3257,6 +3625,15 @@ void DataChannelRelay::stop()
+@@ -3257,6 +3675,21 @@ void DataChannelRelay::stop()
  
      closeDc(m_InputDc, "input");
      closeDc(m_HidDc, "hid");
 +    closeDc(m_FilesDc, "files");
 +#ifdef Q_OS_WIN
 +    closeDc(m_CameraDc, "camera");
++    closeDc(m_WindowsDc, "windows");
++    {
++        // EnlacePC sees the pipe close and puts every window back.
++        std::lock_guard<std::mutex> lk(m_WindowsMutex);
++        m_WindowsPipe.reset();
++    }
 +    {
 +        // Joins the camera's thread: the apps fall back to OBS's placeholder.
 +        std::lock_guard<std::mutex> lk(m_CameraMutex);
@@ -1040,7 +1096,7 @@ index 426b2ad..99f99a2 100644
      // The bench's Ultra stream: its channel closed first, so a send blocked on
      // it returns, then its sender joined. What the queue threw away is the
 diff --git a/backend/src/streaming/DataChannelRelay.h b/backend/src/streaming/DataChannelRelay.h
-index ebd81e0..da6d3df 100644
+index ebd81e0..62c57e9 100644
 --- a/backend/src/streaming/DataChannelRelay.h
 +++ b/backend/src/streaming/DataChannelRelay.h
 @@ -88,6 +88,11 @@ class SctpFlood;
@@ -1049,13 +1105,13 @@ index ebd81e0..da6d3df 100644
  //   in flight finish before the engine goes away.
 +class ClipboardFilePaste;
 +#ifdef Q_OS_WIN
-+namespace enlace { class IpadCamera; }
++namespace enlace { class IpadCamera; class WindowsPipe; }
 +#endif
 +
  class DataChannelRelay : public RelayBase
  {
      Q_OBJECT
-@@ -243,6 +248,11 @@ private:
+@@ -243,6 +248,13 @@ private:
      // @p recvUs: the host's steady clock (µs) when the message came off the
      // channel; 0 for "now". Echoed to the client for a stamped message.
      void onInputMessage(const std::string& message, int64_t recvUs = 0);
@@ -1064,10 +1120,12 @@ index ebd81e0..da6d3df 100644
 +    static constexpr int kFilesChannelId = 6;
 +    /// Enlace: the iPad's camera, JPEG pictures for OBS's virtual camera (Windows).
 +    static constexpr int kCameraChannelId = 7;
++    /// Enlace: the windows mode, messages to and from EnlacePC (Windows).
++    static constexpr int kWindowsChannelId = 8;
      // The reply to an input message that carried a `stamp` (T7 of the radios
      // plan): when it arrived and when its handling ended, on the host's
      // steady clock, so the client can split a click into its way up and the rest.
-@@ -572,6 +582,17 @@ private:
+@@ -572,6 +584,22 @@ private:
      // machine). Written once on the main thread before the relay moves to its
      // dedicated thread, read from relay/libdatachannel threads afterwards.
      bool m_ClipboardEnabled = false;
@@ -1079,6 +1137,11 @@ index ebd81e0..da6d3df 100644
 +    /// virtual camera, made at the first picture. m_CameraMutex guards m_Camera.
 +#ifdef Q_OS_WIN
 +    std::shared_ptr<rtc::DataChannel> m_CameraDc;
++    /// The windows mode: its channel and the pipe to EnlacePC, opened at the
++    /// first message. m_WindowsMutex guards m_WindowsPipe.
++    std::shared_ptr<rtc::DataChannel> m_WindowsDc;
++    std::unique_ptr<enlace::WindowsPipe> m_WindowsPipe;
++    std::mutex m_WindowsMutex;
 +    std::unique_ptr<enlace::IpadCamera> m_Camera;
 +    std::mutex m_CameraMutex;
 +#endif
@@ -1489,3 +1552,194 @@ index 0000000..bc1ef51
 +} // namespace enlace
 +
 +#endif // _WIN32
+diff --git a/backend/src/streaming/EnlaceWindows.h b/backend/src/streaming/EnlaceWindows.h
+new file mode 100644
+index 0000000..eab6760
+--- /dev/null
++++ b/backend/src/streaming/EnlaceWindows.h
+@@ -0,0 +1,185 @@
++/*
++ * Enlace: the "windows" mode, each window of this PC as a window of the iPad.
++ *
++ * The iPad speaks to EnlacePC (the helper that runs in the user's session and
++ * moves the windows) through this relay: one JSON line per message, carried as
++ * is between the "windows" data channel and the named pipe
++ * \\.\pipe\EnlaceVentanas that EnlacePC serves. Nothing here understands the
++ * messages; EnlacePC answers for them.
++ *
++ * The pipe is overlapped: one thread waits on reads while the data channel's
++ * thread writes, which a synchronous pipe handle would serialise into a
++ * deadlock.
++ */
++#pragma once
++
++#ifdef _WIN32
++
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++
++#include <atomic>
++#include <functional>
++#include <mutex>
++#include <string>
++#include <thread>
++
++namespace enlace {
++
++class WindowsPipe
++{
++public:
++    /// @p onLine: each line EnlacePC sends, on the reader thread.
++    /// @p onClosed: the pipe broke or EnlacePC is not there (why).
++    WindowsPipe(std::function<void(const std::string&)> onLine, std::function<void(const std::string&)> onClosed)
++        : m_OnLine(std::move(onLine)), m_OnClosed(std::move(onClosed))
++    {
++        m_Stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++    }
++
++    ~WindowsPipe()
++    {
++        close();
++        if (m_Stop) CloseHandle(m_Stop);
++    }
++
++    WindowsPipe(const WindowsPipe&) = delete;
++    WindowsPipe& operator=(const WindowsPipe&) = delete;
++
++    /// One message. Opens the pipe the first time, and again after a break.
++    bool send(std::string line)
++    {
++        for (char& c : line)
++            if (c == '\n' || c == '\r') c = ' ';
++        line.push_back('\n');
++        std::lock_guard<std::mutex> lk(m_WriteMutex);
++        if (!ensureOpen()) return false;
++        OVERLAPPED ov{};
++        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++        if (!ov.hEvent) return false;
++        DWORD written = 0;
++        BOOL ok = WriteFile(m_Pipe, line.data(), static_cast<DWORD>(line.size()), nullptr, &ov);
++        if (!ok && GetLastError() == ERROR_IO_PENDING) {
++            HANDLE waits[2] = {ov.hEvent, m_Stop};
++            // EnlacePC reads at once; two seconds means it is stuck.
++            DWORD w = WaitForMultipleObjects(2, waits, FALSE, 2000);
++            if (w != WAIT_OBJECT_0) {
++                CancelIoEx(m_Pipe, &ov);
++                GetOverlappedResult(m_Pipe, &ov, &written, TRUE);
++                CloseHandle(ov.hEvent);
++                return false;
++            }
++            ok = GetOverlappedResult(m_Pipe, &ov, &written, FALSE);
++        } else if (ok) {
++            ok = GetOverlappedResult(m_Pipe, &ov, &written, FALSE);
++        }
++        CloseHandle(ov.hEvent);
++        if (!ok || written != line.size()) {
++            broken();
++            return false;
++        }
++        return true;
++    }
++
++    void close()
++    {
++        if (m_Stop) SetEvent(m_Stop);
++        if (m_Reader.joinable()) m_Reader.join();
++        std::lock_guard<std::mutex> lk(m_WriteMutex);
++        if (m_Pipe != INVALID_HANDLE_VALUE) {
++            CloseHandle(m_Pipe);
++            m_Pipe = INVALID_HANDLE_VALUE;
++        }
++    }
++
++private:
++    bool ensureOpen()
++    {
++        if (m_Pipe != INVALID_HANDLE_VALUE && !m_Broken.load()) return true;
++        if (m_Pipe != INVALID_HANDLE_VALUE) {
++            // A failed write may leave the reader waiting on a live pipe.
++            CancelIoEx(m_Pipe, nullptr);
++            if (m_Reader.joinable()) m_Reader.join();
++            CloseHandle(m_Pipe);
++            m_Pipe = INVALID_HANDLE_VALUE;
++        }
++        if (WaitForSingleObject(m_Stop, 0) == WAIT_OBJECT_0) return false;
++        for (int attempt = 0; attempt < 2; ++attempt) {
++            m_Pipe = CreateFileW(L"\\\\.\\pipe\\EnlaceVentanas", GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
++                                 FILE_FLAG_OVERLAPPED, nullptr);
++            if (m_Pipe != INVALID_HANDLE_VALUE) break;
++            // Busy between two sessions: EnlacePC is making the next instance.
++            if (GetLastError() != ERROR_PIPE_BUSY || !WaitNamedPipeW(L"\\\\.\\pipe\\EnlaceVentanas", 1500)) break;
++        }
++        if (m_Pipe == INVALID_HANDLE_VALUE) {
++            const DWORD e = GetLastError();
++            if (m_OnClosed)
++                m_OnClosed(e == ERROR_FILE_NOT_FOUND
++                               ? "EnlacePC no está abierto en el PC, o es una versión sin el modo ventanas."
++                               : "No se pudo hablar con EnlacePC (error " + std::to_string(e) + ").");
++            return false;
++        }
++        m_Broken = false;
++        if (m_Reader.joinable()) m_Reader.join();
++        m_Reader = std::thread([this, pipe = m_Pipe]() { readLoop(pipe); });
++        return true;
++    }
++
++    void broken()
++    {
++        if (m_Broken.exchange(true)) return;
++        if (m_OnClosed) m_OnClosed("Se cortó la conexión con EnlacePC.");
++    }
++
++    void readLoop(HANDLE pipe)
++    {
++        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++        if (!ev) return;
++        std::string pending;
++        char buf[16384];
++        for (;;) {
++            OVERLAPPED ov{};
++            ov.hEvent = ev;
++            ResetEvent(ev);
++            DWORD got = 0;
++            BOOL ok = ReadFile(pipe, buf, sizeof(buf), nullptr, &ov);
++            if (!ok && GetLastError() != ERROR_IO_PENDING) break;
++            HANDLE waits[2] = {ev, m_Stop};
++            DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
++            if (w != WAIT_OBJECT_0) {
++                CancelIoEx(pipe, &ov);
++                GetOverlappedResult(pipe, &ov, &got, TRUE);
++                CloseHandle(ev);
++                return;  // stopping: not a break
++            }
++            if (!GetOverlappedResult(pipe, &ov, &got, FALSE) && GetLastError() != ERROR_MORE_DATA) break;
++            pending.append(buf, got);
++            // A runaway line (EnlacePC never sends more than ~120 KB) is dropped.
++            if (pending.size() > (4u << 20)) pending.clear();
++            size_t start = 0;
++            for (size_t nl; (nl = pending.find('\n', start)) != std::string::npos; start = nl + 1) {
++                if (nl > start && m_OnLine) m_OnLine(pending.substr(start, nl - start));
++            }
++            pending.erase(0, start);
++        }
++        CloseHandle(ev);
++        broken();
++    }
++
++    std::function<void(const std::string&)> m_OnLine;
++    std::function<void(const std::string&)> m_OnClosed;
++    HANDLE m_Pipe = INVALID_HANDLE_VALUE;
++    HANDLE m_Stop = nullptr;
++    std::thread m_Reader;
++    std::mutex m_WriteMutex;
++    std::atomic<bool> m_Broken{false};
++};
++
++}  // namespace enlace
++
++#endif

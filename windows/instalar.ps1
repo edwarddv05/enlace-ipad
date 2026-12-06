@@ -1,4 +1,4 @@
-# Instala EnlacePC en este usuario: compila EnlacePC.cs, lo inicia con la sesion
+# Instala EnlacePC en este usuario: compila EnlacePC.cs y EnlaceVentanas.cs, lo inicia con la sesion
 # y retira los tres programas que hacia por separado (EscalaPantalla, Latido60 y
 # MoverVentanas). No necesita administrador. Se puede ejecutar otra vez para
 # actualizarlo.
@@ -20,7 +20,7 @@ Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
 Start-Sleep -Milliseconds 500
 
 $tmp = Join-Path $dest 'EnlacePC.nuevo.exe'
-& $csc -nologo -target:winexe -optimize+ "-out:$tmp" -r:System.Windows.Forms.dll -r:System.Drawing.dll (Join-Path $PSScriptRoot 'EnlacePC.cs')
+& $csc -nologo -target:winexe -optimize+ "-out:$tmp" -r:System.Windows.Forms.dll -r:System.Drawing.dll -r:System.Core.dll -r:System.Web.Extensions.dll (Join-Path $PSScriptRoot 'EnlacePC.cs') (Join-Path $PSScriptRoot 'EnlaceVentanas.cs')
 if ($LASTEXITCODE -ne 0) { throw 'No se pudo compilar EnlacePC.cs.' }
 Move-Item -Force $tmp $exe
 

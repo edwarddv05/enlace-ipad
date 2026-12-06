@@ -8,6 +8,8 @@
 //    escritorio quieto (el mouse iba a tirones al volver a moverlo).
 //  - Ventanas (antes MoverVentanas.ps1): al aparecer la pantalla virtual, las
 //    ventanas abiertas pasan a ella.
+//  - Ventanas (EnlaceVentanas.cs): el modo en que cada ventana del PC es una
+//    ventana del iPad.
 // Compilar: windows\instalar.ps1 (csc de .NET Framework 4, C# 5).
 // Uso: EnlacePC.exe | --estado | --listar | 150 (fija la escala)
 using System; using System.Diagnostics; using System.Drawing; using System.Collections.Generic; using System.IO; using System.Runtime.InteropServices; using System.Threading; using System.Windows.Forms;
@@ -142,6 +144,8 @@ static class P {
     int r = DisplayConfigSetDeviceInfo(ref s); var b = Find(); Log("escala " + At(v.g, v.g.cur) + " -> " + At(v.g, rel) + " rc=" + r + " queda " + (b.on ? b.Cur + "%" : "?"));
     return 1;
   }
+  /// El modo ventanas: su escala en la pantalla virtual, sin guardarla como la del usuario.
+  internal static void EscalaVentanas(int pct) { if (Find().Cur != pct) Apply(pct); }
   // Aviso con el porcentaje, sobre la pantalla principal (la transmitida). No toma el foco.
   class Osd : Form {
     readonly Label l = new Label(); readonly System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
@@ -180,6 +184,8 @@ static class P {
     void Poll() {
       var v = Find(); if (!v.on) { if (ticks > 0) off = 0; ticks = 0; last = 0; icons = 0; off++; if (off < 12) { if (seen && off >= 3 && off % 3 == 0) RestorePc(); } else if (off % 5 == 0) SavePc(); return; }
       seen = true; off = 0;
+      global::Ventanas.Tick();
+      if (global::Ventanas.Activo || global::Ventanas.EsLienzo()) { ticks = 5; last = 0; return; } // la escala la pone el modo ventanas
       ticks++; if (icons > 0 && --icons % 2 == 0) Icons(); // Explorer tarda en recolocarlos
       if (ticks == 2) { icons = 7; Log("pantalla virtual activa, " + v.Cur + "%"); Apply(Saved()); v = Find(); last = v.on ? v.Cur : 0; }
       else if (ticks > 4 && target == 0 && last > 0 && v.Cur != last) { icons = 7; last = v.Cur; Save(last); Log("cambio hecho en Windows, se guarda " + last + "%"); }
@@ -188,8 +194,9 @@ static class P {
     // minimizadas, cuando se restauran (antes: MoverVentanas.ps1).
     void Ventanas() {
       try {
-        if (!L.Present()) { vdTicks = 0; moved = false; return; }
+        if (!L.Present()) { vdTicks = 0; moved = false; global::Ventanas.OlvidarTraslado(); return; }
         if (++vdTicks < 2) return; // Windows tarda en colocarla
+        if (global::Ventanas.EsLienzo()) return; // modo ventanas: solo las que abre el iPad
         string r = WindowTransfer.Transfer(false, moved);
         if (r != null) { moved = true; Log("ventanas: " + r); }
       } catch (Exception e) { Log("ventanas: " + e.Message); }
@@ -205,11 +212,14 @@ static class P {
   [STAThread] static int Main(string[] a) {
     SetProcessDPIAware();
     if (a.Length > 0 && a[0] == "--listar") { Each((p, nm, g) => Console.WriteLine(nm.friendly + " | " + nm.path + " | actual " + At(g, g.cur) + " recomendada " + At(g, 0) + " max " + At(g, g.max))); return 0; }
+    if (a.Length > 0 && a[0] == "--ventanas") { Console.WriteLine(global::Ventanas.Dump(a.Length > 1 && a[1] == "iconos")); return 0; }
+    if (a.Length > 0 && a[0] == "--servidor") { var f = new Form(); var fh = f.Handle; global::Ventanas.Start(f); Application.Run(); return 0; } // solo la tuberia, para probarla
     if (a.Length > 0 && a[0] == "--estado") { Console.WriteLine(L.Present() ? "pantalla virtual activa" : "sin pantalla virtual"); return 0; }
     int pct; if (a.Length > 0 && int.TryParse(a[0], out pct) && Array.IndexOf(V, pct) >= 0) return Apply(pct) > 0 ? 0 : 2;
     bool first; using (new Mutex(true, "PantallaEnlace.EnlacePC", out first)) {
       if (!first) return 3;
       var w = new W(); var h = w.Handle; int ok = 0;
+      global::Ventanas.Start(w);
       for (int i = 0; i < 2; i++) if (RegisterHotKey(h, i + 1, 0x4007, (uint)(0x7C + i))) ok++;
       Log("EnlacePC: atajos de escala " + ok + "/2, escala guardada " + Saved() + "%, latido y traslado de ventanas en espera");
       Application.Run(w);
@@ -459,7 +469,10 @@ public static class WindowTransfer {
                 foreach (IntPtr window in candidates) {
                     MonitorInfo source;
                     IntPtr origin = MonitorFromWindow(window, 2);
-                    if (origin != target && monitors.TryGetValue(origin, out source) && MoveApp(window, source, destination)) moved++;
+                    if (origin != target && monitors.TryGetValue(origin, out source)) {
+                        global::Ventanas.Anotar(window);
+                        if (MoveApp(window, source, destination)) moved++;
+                    }
                 }
             }
             return String.Format("Pantalla {0} ({1}x{2}): {3} ventanas detectadas, {4} traslados solicitados, {5} minimizadas en espera.",

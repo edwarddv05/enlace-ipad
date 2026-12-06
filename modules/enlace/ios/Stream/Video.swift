@@ -119,7 +119,7 @@ final class Decoder {
 }
 
 /// Dibuja el ultimo cuadro y solo ese: los que no llegaron a tiempo se saltan.
-final class Renderer {
+final class Renderer: FrameSink {
   let layer = CAMetalLayer()
   var onSize: ((CGSize) -> Void)?
   private let device: MTLDevice

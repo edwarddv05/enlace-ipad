@@ -10,7 +10,7 @@ Pod::Spec.new do |s|
   s.source         = { :path => '.' }
   s.static_framework = true
   s.dependency 'ExpoModulesCore'
-  s.source_files = 'EnlaceModule.swift', 'Core/**/*.swift', 'Stream/**/*.swift'
+  s.source_files = 'EnlaceModule.swift', 'Core/**/*.swift', 'Stream/**/*.swift', 'Windows/**/*.swift'
   # Lo descarga y verifica scripts/webrtc.sh
   s.vendored_frameworks = 'Frameworks/WebRTC.xcframework'
   s.frameworks = 'VideoToolbox', 'CoreMedia', 'CoreVideo', 'Metal', 'QuartzCore', 'AVFoundation', 'GameController', 'CryptoKit', 'Security'

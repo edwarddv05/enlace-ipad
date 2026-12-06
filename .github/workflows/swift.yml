@@ -15,7 +15,7 @@ jobs:
         run: |
           cp -R modules/enlace/ios/Frameworks/WebRTC.xcframework/ios-arm64/WebRTC.framework "$RUNNER_TEMP/"
           xcrun -sdk iphoneos swiftc -typecheck -swift-version 5 -target arm64-apple-ios17.0 -F "$RUNNER_TEMP" \
-            modules/enlace/ios/Core/*.swift modules/enlace/ios/Stream/*.swift
+            modules/enlace/ios/Core/*.swift modules/enlace/ios/Stream/*.swift modules/enlace/ios/Windows/*.swift
       - name: Pruebas
         if: always()
         run: |

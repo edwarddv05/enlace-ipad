@@ -18,11 +18,69 @@ struct StartOptions: Record {
   @Field var stats: Bool = false
 }
 
+struct WindowsStartOptions: Record {
+  @Field var url: String = ""
+  @Field var hostId: String = ""
+  @Field var host: String = ""
+  @Field var hostOs: String = ""
+  @Field var appId: Int = 0
+  @Field var fps: Int = 0
+  @Field var kbps: Int = 50000
+  @Field var tcpOnly: Bool = false
+  @Field var chroma444: Bool = false
+  @Field var scale: Int = 200
+  @Field var sensitivity: Double = 1
+  @Field var naturalScroll: Bool = true
+}
+
 public class EnlaceModule: Module {
   private weak var current: StreamViewController?
 
   public func definition() -> ModuleDefinition {
     Name("Enlace")
+
+    Events("onWindowsState", "onWindowsList", "onWindowsThumb", "onWindowsApps", "onWindowsGone")
+
+    OnCreate {
+      // La escena de cada ventana del PC se crea por nombre desde Info.plist.
+      _ = PcWindowSceneDelegate.self
+      DispatchQueue.main.async {
+        WindowsHub.shared.emit = { [weak self] name, body in self?.sendEvent(name, body) }
+      }
+    }
+
+    // MARK: Modo ventanas
+
+    AsyncFunction("windowsConnect") { (o: WindowsStartOptions) in
+      guard self.current == nil else { throw EnlaceError(code: "busy", message: "Cierra primero el escritorio.") }
+      try WindowsHub.shared.connect(WindowsOptions(
+        url: o.url, hostId: o.hostId, host: o.host, hostOs: o.hostOs, appId: o.appId, fps: o.fps, kbps: o.kbps,
+        tcpOnly: o.tcpOnly, chroma444: o.chroma444, scale: max(100, min(o.scale, 300)), naturalScroll: o.naturalScroll,
+        sensitivity: o.sensitivity))
+    }.runOnQueue(.main)
+
+    AsyncFunction("windowsDisconnect") { WindowsHub.shared.disconnect() }.runOnQueue(.main)
+
+    AsyncFunction("windowsState") { () -> [String: Any] in
+      let h = WindowsHub.shared
+      return ["state": h.state, "message": h.message, "host": h.options?.host ?? "", "url": h.options?.url ?? ""]
+    }.runOnQueue(.main)
+
+    AsyncFunction("windowsList") { (thumbs: Bool) in WindowsHub.shared.list(thumbs: thumbs) }.runOnQueue(.main)
+
+    AsyncFunction("windowsApps") { WindowsHub.shared.apps() }.runOnQueue(.main)
+
+    AsyncFunction("windowsLaunch") { (path: String) in WindowsHub.shared.launch(path) }.runOnQueue(.main)
+
+    AsyncFunction("windowsQuit") { (id: Double) in WindowsHub.shared.quitOnPc(Int64(id)) }.runOnQueue(.main)
+
+    /// Abre una ventana del PC en su propia ventana del iPad.
+    AsyncFunction("windowsOpen") { (info: [String: Any]) in
+      var w = info
+      if let n = info["id"] as? NSNumber { w["id"] = NSNumber(value: n.int64Value) }
+      let scene = self.appContext?.utilities?.currentViewController()?.view.window?.windowScene
+      WindowsHub.shared.present(w, from: scene)
+    }.runOnQueue(.main)
 
     AsyncFunction("pair") { (url: String, pin: String, name: String, promise: Promise) in
       self.run(promise) { try await Api.of(url).pair(pin: pin, name: name) }
@@ -59,6 +117,8 @@ public class EnlaceModule: Module {
     /// Presenta la pantalla del PC y responde cuando se cierra.
     AsyncFunction("start") { (o: StartOptions, promise: Promise) in
       guard self.current == nil else { return promise.reject("busy", "Ya hay una transmision abierta.") }
+      // El PC transmite una sola cosa a la vez: el escritorio cierra el modo ventanas.
+      WindowsHub.shared.disconnect()
       guard let top = self.appContext?.utilities?.currentViewController() else { return promise.reject("view", "La app no esta visible.") }
       guard let renderer = Renderer() else { return promise.reject("metal", "Este dispositivo no tiene Metal.") }
       let api: Api

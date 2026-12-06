@@ -17,6 +17,16 @@ struct StreamConfig {
   var kbps: Int
   var chroma444: Bool
   var tcpOnly: Bool
+  /// Modo ventanas: la pantalla virtual es un lienzo con las ventanas que abre
+  /// el iPad, y los monitores del PC siguen encendidos.
+  var windows = false
+}
+
+/// Quien recibe los cuadros decodificados: la pantalla completa o el lienzo.
+protocol FrameSink: AnyObject {
+  func submit(_ b: CVPixelBuffer)
+  func stop()
+  var paused: Bool { get set }
 }
 
 struct StreamStats {
@@ -35,11 +45,13 @@ struct StreamStats {
 final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDelegate {
   let api: Api
   let config: StreamConfig
-  let renderer: Renderer
+  let renderer: FrameSink
   var onState: ((String) -> Void)?
   var onOpen: (() -> Void)?
   var onMessage: (([String: Any]) -> Void)?
   var onEnd: ((String, String) -> Void)?
+  /// Lo que llega por el canal de ventanas (id 8).
+  var onWindows: (([String: Any]) -> Void)?
   private var quitDesktop = false
   private(set) var stats = StreamStats()
   private(set) var open = false
@@ -62,6 +74,10 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   /// La camara del iPad (id 7, negociado): sin orden y sin reenviar lo que
   /// tarda mas de 150 ms. Solo se usa si el PC la anuncia en cameracaps.
   private var cameraCh: RTCDataChannel?
+  /// El modo ventanas (id 8, negociado): mensajes con EnlacePC, en orden.
+  private var windowsCh: RTCDataChannel?
+  /// Lo que se mando antes de que abriera.
+  private var windowsQueue: [[String: Any]] = []
   private var ws: URLSessionWebSocketTask?
   /// El modo -tcp del PC ofrece UDP y TCP a la vez: ICE prueba los dos en la
   /// misma conexion y se queda con UDP si llega. Sin reabrir la sesion ni
@@ -96,7 +112,7 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   private var dropsSeen = 0
   private var pipKeyAskedMs = 0.0
 
-  init(api: Api, config: StreamConfig, renderer: Renderer) {
+  init(api: Api, config: StreamConfig, renderer: FrameSink) {
     self.api = api
     self.config = config
     self.renderer = renderer
@@ -124,8 +140,9 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       "stream_bitrate": config.kbps, "stream_bitrate_auto": false, "stream_height": config.height,
       "stream_aspect": "\(config.width):\(config.height)", "follow_display_shape": true, "stream_fit_box": true, "stream_allow_upscale": true,
       "stream_match_display": true, "stream_fallback_width": 0, "stream_fallback_height": 0, "mic_enabled": true,
-      // Solo la pantalla del iPad: las del PC se apagan mientras dura.
-      "others_off": true,
+      // Solo la pantalla del iPad: las del PC se apagan mientras dura. En el
+      // modo ventanas siguen encendidas: alli se quedan las que no se abren.
+      "others_off": !config.windows,
       "transport_mode": modes[attempt],
     ]
     Task { @MainActor in
@@ -258,6 +275,10 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     cc.channelId = 7
     cc.isOrdered = false
     cc.maxPacketLifeTime = 150
+    let wc = RTCDataChannelConfiguration()
+    wc.isNegotiated = true
+    wc.channelId = 8
+    wc.isOrdered = true
     audio = a
     factory = f
     pc = p
@@ -265,10 +286,12 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     inputCh = p.dataChannel(forLabel: "input", configuration: i)
     filesCh = p.dataChannel(forLabel: "files", configuration: fc)
     cameraCh = p.dataChannel(forLabel: "camera", configuration: cc)
+    if config.windows { windowsCh = p.dataChannel(forLabel: "windows", configuration: wc) }
     videoCh?.delegate = self
     inputCh?.delegate = self
     filesCh?.delegate = self
     cameraCh?.delegate = self
+    windowsCh?.delegate = self
   }
 
   /// La firma del PC se comprueba ANTES de aceptar nada de su oferta.
@@ -392,6 +415,8 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     filesChannelAnnounced = false
     cameraCh?.delegate = nil
     cameraCh = nil
+    windowsCh?.delegate = nil
+    windowsCh = nil
     pc?.delegate = nil
     pc?.close()
     pc = nil
@@ -473,6 +498,24 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     c.sendData(RTCDataBuffer(data: d, isBinary: false))
   }
 
+  /// Un mensaje para EnlacePC; espera a que el canal abra.
+  func sendWindows(_ o: [String: Any]) {
+    var m = o
+    m["type"] = "win"
+    guard let c = windowsCh, c.readyState == .open else {
+      if windowsQueue.count < 64 { windowsQueue.append(m) }
+      return
+    }
+    _ = transmit(m, on: c)
+  }
+
+  private func flushWindows() {
+    guard let c = windowsCh, c.readyState == .open else { return }
+    let q = windowsQueue
+    windowsQueue = []
+    q.forEach { _ = transmit($0, on: c) }
+  }
+
   private func transmit(_ o: [String: Any], on channel: RTCDataChannel?) -> Bool {
     guard let c = channel, c.readyState == .open, let d = try? JSONSerialization.data(withJSONObject: o) else { return false }
     return c.sendData(RTCDataBuffer(data: d, isBinary: false))
@@ -536,7 +579,8 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     open = true
     ws?.cancel(with: .normalClosure, reason: nil)
     ws = nil
-    send(["type": "cursormode", "composite": true, "cursorPx": 0])
+    // En el modo ventanas se ve el puntero del iPad: el del PC no se dibuja.
+    send(["type": "cursormode", "composite": !config.windows, "cursorPx": 0])
     // Los fps elegidos son constantes: sin esto el host de MoonlightWeb solo
     // manda un cuadro cuando algo cambia en pantalla (30-45 fps con un video o
     // el escritorio quieto). Con la pantalla quieta los cuadros repetidos son
@@ -648,6 +692,7 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
 
   func dataChannelDidChangeState(_ c: RTCDataChannel) {
     DispatchQueue.main.async {
+      if c === self.windowsCh, c.readyState == .open { self.flushWindows() }
       guard c === self.videoCh || c === self.inputCh else { return }
       if c.readyState == .open { self.opened() }
       if c.readyState == .closed && self.open { self.finish("lost", "Se perdio la conexion con el PC.") }
@@ -660,6 +705,13 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       let d = b.data
       video.async { self.chunk(d) }
     } else if let o = try? JSONSerialization.jsonObject(with: b.data) as? [String: Any] {
+      if c.channelId == 8 {
+        DispatchQueue.main.async {
+          guard c === self.windowsCh, !self.ended else { return }
+          self.onWindows?(o)
+        }
+        return
+      }
       DispatchQueue.main.async {
         let isAck = (o["type"] as? String) == "fileclipboardack"
         // El canal de archivos solo trae sus confirmaciones.
