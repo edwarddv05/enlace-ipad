@@ -12,6 +12,26 @@ index 2fa6b3b..21f387e 100644
                                                   # mmdevapi: ActivateAudioInterfaceAsync, the
                                                   # focused-app loopback (AppAudioCapture).
                                                   mmdevapi)
+diff --git a/backend/native-host/include/mw/native/SessionConfig.h b/backend/native-host/include/mw/native/SessionConfig.h
+index 09ce5f7..67a4d3f 100644
+--- a/backend/native-host/include/mw/native/SessionConfig.h
++++ b/backend/native-host/include/mw/native/SessionConfig.h
+@@ -181,6 +181,15 @@ struct SessionConfig
+     /// user needs to see where they are pointing.
+     bool captureCursor = true;
+ 
++    /// Enlace: one window of the host (its HWND) instead of a display. The
++    /// session captures that window alone through Windows.Graphics.Capture,
++    /// with the dialogs and menus it owns, encodes it at its own size and
++    /// follows it when it is resized. It injects no input, plays no audio and
++    /// never touches the display's mode: the session of the display the
++    /// window sits on does all that. `displayId` still names that display,
++    /// for the GPU. Windows only; zero, the default, captures the display.
++    uint64_t captureWindow = 0;
++
+     /// The client's display refresh, in millihertz, when the browser measured
+     /// one. Zero means "unknown". Read together with clientVsync: a client
+     /// that presents on its vsync gets a stream cadence that is an integer
 diff --git a/backend/native-host/src/audio/windows/WasapiLoopback.cpp b/backend/native-host/src/audio/windows/WasapiLoopback.cpp
 index 4fa83b5..588bd9a 100644
 --- a/backend/native-host/src/audio/windows/WasapiLoopback.cpp
@@ -58,6 +78,134 @@ index 4fa83b5..588bd9a 100644
                                                 " us: " + std::to_string(pacer.deferrals()) +
                                                 " waits for a late capture so far)"
                                           : std::string()));
+diff --git a/backend/native-host/src/capture/windows/WgcCapture.cpp b/backend/native-host/src/capture/windows/WgcCapture.cpp
+index 3a8098a..1f1dafa 100644
+--- a/backend/native-host/src/capture/windows/WgcCapture.cpp
++++ b/backend/native-host/src/capture/windows/WgcCapture.cpp
+@@ -291,17 +291,27 @@ bool WgcCapture::start(std::string& error)
+     // duplicate — a hybrid laptop's panel is listed on the adapter it is wired
+     // to and duplication of it fails all the same — so this lookup works
+     // precisely in the case that brought us here.
+-    ComPtr<IDXGIOutput> output;
+-    if (FAILED(adapter->EnumOutputs(m_OutputIndex, output.ReleaseAndGetAddressOf())) || !output) {
+-        error = "that display is no longer attached to this GPU";
+-        return false;
+-    }
+-    DXGI_OUTPUT_DESC outputDesc = {};
+-    if (FAILED(output->GetDesc(&outputDesc)) || !outputDesc.Monitor) {
+-        error = "that display has no monitor handle";
+-        return false;
++    // A window has no output of its own: it is whatever the compositor
++    // draws of it, on any display.
++    if (m_Window) {
++        if (!::IsWindow(m_Window)) {
++            error = "that window is gone";
++            return false;
++        }
++    } else {
++        ComPtr<IDXGIOutput> output;
++        if (FAILED(adapter->EnumOutputs(m_OutputIndex, output.ReleaseAndGetAddressOf())) ||
++            !output) {
++            error = "that display is no longer attached to this GPU";
++            return false;
++        }
++        DXGI_OUTPUT_DESC outputDesc = {};
++        if (FAILED(output->GetDesc(&outputDesc)) || !outputDesc.Monitor) {
++            error = "that display has no monitor handle";
++            return false;
++        }
++        m_Monitor = outputDesc.Monitor;
+     }
+-    m_Monitor = outputDesc.Monitor;
+ 
+     if (m_Given) {
+         // The caller's device — on this adapter, or the compositor would hand
+@@ -354,9 +364,13 @@ bool WgcCapture::start(std::string& error)
+         error = "the capture-item factory is unavailable";
+         return false;
+     }
+-    hr = interop->CreateForMonitor(m_Monitor, IID_PPV_ARGS(d->item.ReleaseAndGetAddressOf()));
++    if (m_Window)
++        hr = interop->CreateForWindow(m_Window, IID_PPV_ARGS(d->item.ReleaseAndGetAddressOf()));
++    else
++        hr = interop->CreateForMonitor(m_Monitor, IID_PPV_ARGS(d->item.ReleaseAndGetAddressOf()));
+     if (FAILED(hr) || !d->item) {
+-        error = "this display cannot be captured (" + hresultToString(hr) + ")";
++        error = std::string(m_Window ? "this window" : "this display") + " cannot be captured (" +
++                hresultToString(hr) + ")";
+         return false;
+     }
+ 
+@@ -438,6 +452,19 @@ bool WgcCapture::start(std::string& error)
+                   "needs Windows 11)");
+     }
+ 
++#if WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION >= 0x130000
++    // A window's menus, dialogs and tooltips are windows of their own: without
++    // this they would be missing from its picture (Windows 11 24H2).
++    if (m_Window) {
++        ComPtr<WGC::IGraphicsCaptureSession6> session6;
++        if (SUCCEEDED(d->session.As(&session6)))
++            session6->put_IncludeSecondaryWindows(true);
++        else
++            log::info("[native] WGC: this Windows build leaves a window's menus out of its "
++                      "capture (IncludeSecondaryWindows needs Windows 11 24H2)");
++    }
++#endif
++
+     if (FAILED(d->session->StartCapture())) {
+         error = "the capture session refused to start";
+         return false;
+@@ -445,7 +472,15 @@ bool WgcCapture::start(std::string& error)
+ 
+     MONITORINFO monitorInfo = {};
+     monitorInfo.cbSize = sizeof(monitorInfo);
+-    if (::GetMonitorInfoW(m_Monitor, &monitorInfo)) {
++    RECT windowRect = {};
++    if (m_Window) {
++        if (::GetWindowRect(m_Window, &windowRect)) {
++            m_DesktopRect.left = windowRect.left;
++            m_DesktopRect.top = windowRect.top;
++            m_DesktopRect.right = windowRect.right;
++            m_DesktopRect.bottom = windowRect.bottom;
++        }
++    } else if (::GetMonitorInfoW(m_Monitor, &monitorInfo)) {
+         m_DesktopRect.left = monitorInfo.rcMonitor.left;
+         m_DesktopRect.top = monitorInfo.rcMonitor.top;
+         m_DesktopRect.right = monitorInfo.rcMonitor.right;
+@@ -460,7 +495,8 @@ bool WgcCapture::start(std::string& error)
+     m_QpcOrigin = now.QuadPart;
+     m_SteadyOriginUs = steadyNowUs();
+ 
+-    log::info("[native] Windows.Graphics.Capture started: " + std::to_string(m_Width) + "x" +
++    log::info(std::string("[native] Windows.Graphics.Capture started") +
++              (m_Window ? " on a window: " : ": ") + std::to_string(m_Width) + "x" +
+               std::to_string(m_Height) + " (SDR, BGRA8)");
+     return true;
+ }
+diff --git a/backend/native-host/src/capture/windows/WgcCapture.h b/backend/native-host/src/capture/windows/WgcCapture.h
+index 7c2a643..3437783 100644
+--- a/backend/native-host/src/capture/windows/WgcCapture.h
++++ b/backend/native-host/src/capture/windows/WgcCapture.h
+@@ -93,6 +93,10 @@ public:
+     /// lien », route B). Set before start(); the device must sit on the adapter
+     /// the capture was asked for, or start() refuses. Null takes it back.
+     void useDevice(ID3D11Device* device);
++    /// Enlace: capture this window (and the dialogs and menus it owns)
++    /// instead of the display. Set before start(). The adapter still comes
++    /// from the constructor: the compositor hands the window over on it.
++    void setWindow(HWND window) { m_Window = window; }
+ 
+     bool start(std::string& error) override;
+     AcquireStatus acquire(int timeoutMs, CapturedFrame& frame) override;
+@@ -122,6 +126,7 @@ private:
+     uint64_t m_AdapterLuid = 0;
+     unsigned m_OutputIndex = 0;
+     HMONITOR m_Monitor = nullptr;
++    HWND m_Window = nullptr;
+ 
+     Microsoft::WRL::ComPtr<ID3D11Device> m_Device;
+     Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_Context;
 diff --git a/backend/native-host/src/platform/linux/LinuxSession.cpp b/backend/native-host/src/platform/linux/LinuxSession.cpp
 index 65eb067..8251028 100644
 --- a/backend/native-host/src/platform/linux/LinuxSession.cpp
@@ -81,7 +229,7 @@ index 65eb067..8251028 100644
              const int timeoutMs = refineSoon ? refineTimeoutMs : idleTimeoutMs;
  
 diff --git a/backend/native-host/src/platform/windows/WindowsSession.cpp b/backend/native-host/src/platform/windows/WindowsSession.cpp
-index 51698c2..b85b267 100644
+index 51698c2..160bb17 100644
 --- a/backend/native-host/src/platform/windows/WindowsSession.cpp
 +++ b/backend/native-host/src/platform/windows/WindowsSession.cpp
 @@ -57,6 +57,8 @@
@@ -93,7 +241,108 @@ index 51698c2..b85b267 100644
  // DwmGetCompositionTimingInfo, for the click trace (clicktrace=1) only.
  #include <dwmapi.h>
  
-@@ -2343,6 +2345,15 @@ private:
+@@ -347,11 +349,13 @@ public:
+         // "Match my screen": the display in the client's own mode for the
+         // session, when its driver lists one — before the capture opens, so
+         // the first frame is already the right size. Best effort.
+-        const bool modeChanged = applyClientMode(*display);
++        // Enlace: a window's session leaves the display alone — the display's
++        // own session sets its mode.
++        const bool modeChanged = !windowCapture() && applyClientMode(*display);
+         // No mode to switch to: the session becomes what Auto would have
+         // been — the client's Auto box to fit, never upscaled — and the
+         // Selector's shaping (done with upscaling allowed) is redone below.
+-        const bool fellBack = !modeChanged && fallBackFromMatch(m_Config);
++        const bool fellBack = !windowCapture() && !modeChanged && fallBackFromMatch(m_Config);
+         if (fellBack)
+             log::info("[native] \"Match my screen\" falls back to Auto: fitting " +
+                       std::to_string(m_Config.width) + "x" + std::to_string(m_Config.height));
+@@ -441,6 +445,8 @@ public:
+                       std::to_string(m_Config.width) + "x" + std::to_string(m_Config.height) +
+                       " -> " + std::to_string(frame.width) + "x" + std::to_string(frame.height));
+         }
++        // A window streams at its own size, whatever the display's is.
++        if (windowCapture()) frame = windowFrame();
+         if (!buildPipeline(frame.width, frame.height, error)) return false;
+ 
+         m_Info = SessionInfo{};
+@@ -509,7 +515,8 @@ public:
+         // streams but cannot inject is degraded; a session that refuses to
+         // start because of input gives the user nothing at all. The log says
+         // which one they got.
+-        startInput(m_Capture->desktopRect());
++        // A window's session injects nothing: the display's session does.
++        if (!windowCapture()) startInput(m_Capture->desktopRect());
+         startAudio();
+ 
+         // The first frame must be a keyframe — a client has nothing to decode
+@@ -1325,6 +1332,10 @@ private:
+         // startCapture() takes it from there.
+         const bool attached = platform::attachThread();
+ 
++        // Enlace: one window, through Windows.Graphics.Capture alone — the
++        // duplication copies displays, never a window.
++        if (windowCapture()) return openWgcWindow(error);
++
+         // Which output the display is now — before either backend is asked
+         // for it by index. See locateOutput().
+         if (!locateOutput(error)) return false;
+@@ -1454,6 +1465,37 @@ private:
+         return false;
+     }
+ 
++    /// Enlace: the session's window (SessionConfig::captureWindow) through
++    /// Windows.Graphics.Capture: m_Capture and m_CaptureApi set.
++    bool openWgcWindow(std::string& error)
++    {
++        std::string why;
++        if (!capture::WgcCapture::available(&why)) {
++            error = "Windows.Graphics.Capture is unavailable here: " + why;
++            return false;
++        }
++        auto wgc = std::make_unique<capture::WgcCapture>(m_Target.captureAdapterHandle,
++                                                         m_Target.outputIndex);
++        wgc->setWindow(reinterpret_cast<HWND>(static_cast<uintptr_t>(m_Config.captureWindow)));
++        m_Capture = std::move(wgc);
++        if (!m_Capture->start(error)) {
++            m_Capture.reset();
++            return false;
++        }
++        m_CaptureApi = CaptureApi::WindowsGraphicsCapture;
++        m_DdaMayReturn = false;
++        return true;
++    }
++
++    bool windowCapture() const { return m_Config.captureWindow != 0; }
++
++    /// A window's frame: its own size, even (the encoders want it).
++    FrameSize windowFrame() const
++    {
++        const int w = m_Capture->width() & ~1, h = m_Capture->height() & ~1;
++        return FrameSize{w < 64 ? 64 : w, h < 64 ? 64 : h};
++    }
++
+     /// Windows.Graphics.Capture on the display (the caller has asked
+     /// WgcCapture::available first): m_Capture and m_CaptureApi set. False
+     /// with start()'s reason.
+@@ -2046,6 +2088,16 @@ private:
+             }
+         }
+ 
++        // Enlace: a window that was resized streams at its new size.
++        if (windowCapture()) {
++            full = windowFrame();
++            frameWidth = full.width;
++            frameHeight = full.height;
++            if (frameWidth != m_Info.width || frameHeight != m_Info.height)
++                log::info("[native] the window is now " + std::to_string(frameWidth) + "x" +
++                          std::to_string(frameHeight) + " — the stream follows it");
++        }
++
+         // buildPipeline() releases the old converter and encoder before it
+         // builds the new ones — see there.
+         if (!buildPipeline(frameWidth, frameHeight, error)) {
+@@ -2343,6 +2395,15 @@ private:
          // stop() promptly, long enough that an idle desktop costs nothing.
          constexpr int kAcquireTimeoutMs = 100;
  
@@ -109,7 +358,7 @@ index 51698c2..b85b267 100644
          // How long a perfectly still desktop may go without sending anything,
          // when the client has asked for nothing in particular.
          //
-@@ -2815,6 +2826,19 @@ private:
+@@ -2815,6 +2876,19 @@ private:
              emitLater(frameNumber, stamps);
              noteReal();
          };
@@ -129,7 +378,7 @@ index 51698c2..b85b267 100644
  
          m_LoopStartUs = steadyNowUs();
          m_LoopGateGen = m_DesktopGate ? m_DesktopGate->generation() : 0;
-@@ -2944,8 +2968,15 @@ private:
+@@ -2944,8 +3018,15 @@ private:
              // wait — a client that asked for nothing still sleeps the full
              // 100 ms on an idle desktop.
              const int64_t idleIntervalUs = floorIntervalUs();
@@ -147,7 +396,7 @@ index 51698c2..b85b267 100644
                                            : kAcquireTimeoutMs;
              // A picture held for the decode credit or the link is looked at
              // every millisecond: it goes the moment the credit is back.
-@@ -3243,12 +3274,15 @@ private:
+@@ -3243,12 +3324,15 @@ private:
              // did not, so it is re-converted from our own copy with the cursor
              // at its new place.
              if (status == capture::AcquireStatus::PointerOnly) {
@@ -169,6 +418,14 @@ index 51698c2..b85b267 100644
                  m_CursorDirty.store(false);
                  const int64_t submittedUs = steadyNowUs();
                  if (!m_Pipeline->convertHeld(*m_Capture, m_Capture->cursor(), cursorDraw(),
+@@ -4083,6 +4167,7 @@ private:
+     /// Mouse Keys are the fallback, for a host where it could not be made.
+     void keepPointerShown()
+     {
++        if (windowCapture()) return;
+         bool ownMouse = false;
+         {
+             std::lock_guard<std::mutex> lock(m_InputMutex);
 diff --git a/backend/src/common/PrivilegedPlace.cpp b/backend/src/common/PrivilegedPlace.cpp
 index ef113e3..5d0f426 100644
 --- a/backend/src/common/PrivilegedPlace.cpp
@@ -599,10 +856,10 @@ index 928e7d7..930694d 100644
  
      switch (read.kind) {
 diff --git a/backend/src/streaming/DataChannelRelay.cpp b/backend/src/streaming/DataChannelRelay.cpp
-index 426b2ad..39b23e1 100644
+index 426b2ad..9b0fd9c 100644
 --- a/backend/src/streaming/DataChannelRelay.cpp
 +++ b/backend/src/streaming/DataChannelRelay.cpp
-@@ -17,8 +17,22 @@
+@@ -17,8 +17,23 @@
  
  #include "DataChannelRelay.h"
  #include "common/PrivilegedPlace.h"
@@ -616,6 +873,7 @@ index 426b2ad..39b23e1 100644
 +#include <QFileInfo>
 +#include <QGuiApplication>
 +#include <QJsonArray>
++#include <QPointer>
 +#include <QMimeData>
 +#include <QRegularExpression>
 +#include <QSet>
@@ -625,7 +883,15 @@ index 426b2ad..39b23e1 100644
  #include "InputActivity.h"
  #include "InputMessageCodec.h"
  #include "PacketMarking.h"
-@@ -59,6 +73,20 @@ extern "C" {
+@@ -42,6 +57,7 @@ extern "C" {
+ #include <QDir>
+ #include <QFileInfo>
+ #include <QJsonArray>
++#include <QPointer>
+ #include <QRandomGenerator>
+ #include <QJsonDocument>
+ #include <QJsonObject>
+@@ -59,6 +75,21 @@ extern "C" {
  #include <random>
  #include <cstring>
  
@@ -641,12 +907,13 @@ index 426b2ad..39b23e1 100644
 +#include <aclapi.h>
 +#include "EnlaceCamera.h"
 +#include "EnlaceWindows.h"
++#include "EnlaceWindowStreams.h"
 +#endif
 +
  // ============================================================================
  // HEVC VPS/SPS patching helpers
  // Chrome Windows HEVC decoder may produce a black frame from the initial
-@@ -470,6 +498,232 @@ static bool patchHevcKeyframe(QByteArray& data)
+@@ -470,6 +501,232 @@ static bool patchHevcKeyframe(QByteArray& data)
  
  // ============================================================================
  
@@ -879,7 +1146,7 @@ index 426b2ad..39b23e1 100644
  DataChannelRelay::DataChannelRelay(IMediaEngine* engine, QObject* parent)
      : RelayBase(parent)
      , m_Shim(engine)
-@@ -1401,13 +1655,49 @@ void DataChannelRelay::createDataChannels()
+@@ -1401,13 +1658,49 @@ void DataChannelRelay::createDataChannels()
              if (m_ClipboardEnabled) {
                  // Advertise clipboard sync, then push the current host
                  // clipboard once so copy-before-connect pastes locally.
@@ -931,7 +1198,7 @@ index 426b2ad..39b23e1 100644
              // Whether this host recreates WebHID devices: the page sends the
              // devices it was asked to from this answer.
              sendHidCaps();
-@@ -1454,6 +1744,130 @@ void DataChannelRelay::createDataChannels()
+@@ -1454,6 +1747,158 @@ void DataChannelRelay::createDataChannels()
          });
      }
  
@@ -1037,12 +1304,39 @@ index 426b2ad..39b23e1 100644
 +                if (!text || text->empty() || text->size() > (1u << 20) || m_Stopping.load()) return;
 +                std::lock_guard<std::mutex> lk(m_WindowsMutex);
 +                if (!m_WindowsPipe) {
-+                    auto reply = [weak](const std::string& line) {
++                    auto say = [weak](const std::string& line) {
 +                        const auto dc = weak.lock();
 +                        if (!dc || !dc->isOpen()) return;
 +                        try {
 +                            dc->send(line);
 +                        } catch (const std::exception&) {}
++                    };
++                    // One video per window, on the native engine: made from
++                    // its session, each on a channel of its own.
++                    if (auto* native = qobject_cast<NativeMediaEngine*>(m_Shim)) {
++                        const QPointer<NativeMediaEngine> engine(native);
++                        m_WindowStreams = std::make_shared<enlace::WindowStreams>(
++                            m_Pc,
++                            [engine](uint64_t hwnd, int w, int h, int kbps,
++                                     mw::native::VideoCallback onVideo, std::string& error)
++                                -> std::unique_ptr<mw::native::Session> {
++                                if (!engine) {
++                                    error = "sin motor";
++                                    return nullptr;
++                                }
++                                return engine->createWindowSession(hwnd, w, h, kbps,
++                                                                   std::move(onVideo), error);
++                            },
++                            say,
++                            [engine](bool on) {
++                                if (engine) engine->setWindowsStreaming(on);
++                            },
++                            native->clientBitrateKbps());
++                    }
++                    const std::weak_ptr<enlace::WindowStreams> streams = m_WindowStreams;
++                    auto reply = [say, streams](const std::string& line) {
++                        if (const auto s = streams.lock()) s->fromPc(line);
++                        say(line);
 +                    };
 +                    m_WindowsPipe = std::make_unique<enlace::WindowsPipe>(reply, [reply](const std::string& why) {
 +                        const QJsonObject o{{QStringLiteral("type"), QStringLiteral("win")},
@@ -1053,6 +1347,7 @@ index 426b2ad..39b23e1 100644
 +                    });
 +                    qInfo() << "[Windows] the iPad opened the windows mode";
 +                }
++                if (m_WindowStreams && m_WindowStreams->fromIpad(*text)) return;
 +                m_WindowsPipe->send(*text);
 +            });
 +        }
@@ -1062,7 +1357,7 @@ index 426b2ad..39b23e1 100644
      // --- HID DataChannel (the HID passthrough's input reports, plan P2) ---
      // Unordered and never retransmitted: each report carries the device's
      // whole state, so the next one repairs a loss, and the page sends an
-@@ -1949,6 +2363,10 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
+@@ -1949,6 +2394,10 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
      if (!InputMsg::allowed(type, m_InputPolicy)) return;
      // Somebody using the stream, for a booth's idle take-over (InputActivity).
      InputActivity::noteIfActivity(type);
@@ -1073,13 +1368,22 @@ index 426b2ad..39b23e1 100644
  
      // A message the client stamped (the click → flag probe, the uplink bench)
      // is answered once handled, whatever its type: when it arrived, and, by the
-@@ -3257,6 +3675,21 @@ void DataChannelRelay::stop()
+@@ -3257,6 +3706,30 @@ void DataChannelRelay::stop()
  
      closeDc(m_InputDc, "input");
      closeDc(m_HidDc, "hid");
 +    closeDc(m_FilesDc, "files");
 +#ifdef Q_OS_WIN
 +    closeDc(m_CameraDc, "camera");
++    {
++        // The windows' sessions first: their channels close with them.
++        std::shared_ptr<enlace::WindowStreams> streams;
++        {
++            std::lock_guard<std::mutex> lk(m_WindowsMutex);
++            streams = std::move(m_WindowStreams);
++        }
++        if (streams) streams->stop();
++    }
 +    closeDc(m_WindowsDc, "windows");
 +    {
 +        // EnlacePC sees the pipe close and puts every window back.
@@ -1096,7 +1400,7 @@ index 426b2ad..39b23e1 100644
      // The bench's Ultra stream: its channel closed first, so a send blocked on
      // it returns, then its sender joined. What the queue threw away is the
 diff --git a/backend/src/streaming/DataChannelRelay.h b/backend/src/streaming/DataChannelRelay.h
-index ebd81e0..62c57e9 100644
+index ebd81e0..b956d41 100644
 --- a/backend/src/streaming/DataChannelRelay.h
 +++ b/backend/src/streaming/DataChannelRelay.h
 @@ -88,6 +88,11 @@ class SctpFlood;
@@ -1105,7 +1409,7 @@ index ebd81e0..62c57e9 100644
  //   in flight finish before the engine goes away.
 +class ClipboardFilePaste;
 +#ifdef Q_OS_WIN
-+namespace enlace { class IpadCamera; class WindowsPipe; }
++namespace enlace { class IpadCamera; class WindowsPipe; class WindowStreams; }
 +#endif
 +
  class DataChannelRelay : public RelayBase
@@ -1125,7 +1429,7 @@ index ebd81e0..62c57e9 100644
      // The reply to an input message that carried a `stamp` (T7 of the radios
      // plan): when it arrived and when its handling ended, on the host's
      // steady clock, so the client can split a click into its way up and the rest.
-@@ -572,6 +584,22 @@ private:
+@@ -572,6 +584,25 @@ private:
      // machine). Written once on the main thread before the relay moves to its
      // dedicated thread, read from relay/libdatachannel threads afterwards.
      bool m_ClipboardEnabled = false;
@@ -1141,6 +1445,9 @@ index ebd81e0..62c57e9 100644
 +    /// first message. m_WindowsMutex guards m_WindowsPipe.
 +    std::shared_ptr<rtc::DataChannel> m_WindowsDc;
 +    std::unique_ptr<enlace::WindowsPipe> m_WindowsPipe;
++    /// A video of its own for each open window (EnlaceWindowStreams.h), made
++    /// with the pipe; null on the GameStream engine.
++    std::shared_ptr<enlace::WindowStreams> m_WindowStreams;
 +    std::mutex m_WindowsMutex;
 +    std::unique_ptr<enlace::IpadCamera> m_Camera;
 +    std::mutex m_CameraMutex;
@@ -1552,6 +1859,404 @@ index 0000000..bc1ef51
 +} // namespace enlace
 +
 +#endif // _WIN32
+diff --git a/backend/src/streaming/EnlaceWindowStreams.h b/backend/src/streaming/EnlaceWindowStreams.h
+new file mode 100644
+index 0000000..fa230e3
+--- /dev/null
++++ b/backend/src/streaming/EnlaceWindowStreams.h
+@@ -0,0 +1,392 @@
++/*
++ * Enlace: one video per window in the "windows" mode.
++ *
++ * EnlacePC tiles the windows the iPad opened on the virtual display and says
++ * where each one is ("layout"). Before this, the iPad received the whole
++ * display as one video and cut each window out of it: the full 4K was encoded
++ * and sent however few windows were open. Here each open window gets a native
++ * session of its own (SessionConfig::captureWindow): Windows.Graphics.Capture
++ * of that window alone, encoded at the window's size, sent on a data channel
++ * of its own in the video channel's chunks. The display's session stays for
++ * the input, the audio and the pointer, its picture slowed to a trickle while
++ * every open window has its own stream.
++ *
++ * To the iPad, on the windows channel:
++ *   {"op":"stream","id":<hwnd>,"channel":<sctp id>,"w":..,"h":..}  a stream is up
++ *   {"op":"streamend","id":<hwnd>}                                 it stopped
++ *   {"op":"streamfail","id":<hwnd>,"why":".."}                     it could not start
++ * From the iPad: {"op":"keyframe","id":<hwnd>} — answered here, never sent on
++ * to EnlacePC. An iPad that does not know these keeps cutting the display.
++ */
++#pragma once
++#ifdef _WIN32
++
++#include "FrameChunks.h"
++#include "mw/native/NativeHost.h"
++
++#include <QDebug>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++
++#include <rtc/rtc.hpp>
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <deque>
++#include <functional>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <set>
++#include <string>
++#include <thread>
++
++namespace enlace {
++
++class WindowStreams
++{
++public:
++    /// Makes a window's session (not started): hwnd, its size, the rate,
++    /// where its frames go, and why on failure.
++    using Factory = std::function<std::unique_ptr<mw::native::Session>(
++        uint64_t hwnd, int width, int height, int kbps, mw::native::VideoCallback onVideo,
++        std::string& error)>;
++    /// One line to the iPad on the windows channel.
++    using Say = std::function<void(const std::string&)>;
++    /// The display's own stream: slowed (true) while the windows have theirs,
++    /// back to normal (false).
++    using Throttle = std::function<void(bool)>;
++
++    WindowStreams(std::shared_ptr<rtc::PeerConnection> pc, Factory factory, Say say,
++                  Throttle throttle, int totalKbps)
++        : m_Pc(std::move(pc)), m_Factory(std::move(factory)), m_Say(std::move(say)),
++          m_Throttle(std::move(throttle)), m_TotalKbps(totalKbps > 0 ? totalKbps : 50000)
++    {
++        m_Worker = std::thread([this] { work(); });
++    }
++
++    ~WindowStreams() { stop(); }
++
++    WindowStreams(const WindowStreams&) = delete;
++    WindowStreams& operator=(const WindowStreams&) = delete;
++
++    /// A line EnlacePC sent, before it goes on to the iPad.
++    void fromPc(const std::string& line)
++    {
++        const QJsonObject m = QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
++        const QString op = m.value(QStringLiteral("op")).toString();
++        if (op == QStringLiteral("layout")) {
++            std::map<uint64_t, std::pair<int, int>> want;
++            for (const QJsonValue v : m.value(QStringLiteral("items")).toArray()) {
++                const QJsonObject i = v.toObject();
++                const QJsonArray r = i.value(QStringLiteral("rect")).toArray();
++                const uint64_t id = static_cast<uint64_t>(i.value(QStringLiteral("id")).toDouble());
++                if (!id || r.size() != 4) continue;
++                want[id] = {r.at(2).toInt(), r.at(3).toInt()};
++            }
++            post([this, want] { reconcile(want); });
++        } else if (op == QStringLiteral("gone")) {
++            const uint64_t id = static_cast<uint64_t>(m.value(QStringLiteral("id")).toDouble());
++            post([this, id] { end(id, true); });
++        }
++    }
++
++    /// A line from the iPad: true when it was this module's (not EnlacePC's).
++    bool fromIpad(const std::string& text)
++    {
++        if (text.find("\"keyframe\"") == std::string::npos) return false;
++        const QJsonObject m = QJsonDocument::fromJson(QByteArray::fromStdString(text)).object();
++        if (m.value(QStringLiteral("op")).toString() != QStringLiteral("keyframe")) return false;
++        const uint64_t id = static_cast<uint64_t>(m.value(QStringLiteral("id")).toDouble());
++        std::lock_guard<std::mutex> lk(m_Mutex);
++        const auto it = m_Streams.find(id);
++        if (it != m_Streams.end()) {
++            it->second->needKey = true;
++            if (it->second->session) it->second->session->requestKeyframe();
++        }
++        return true;
++    }
++
++    /// Every stream stopped, the worker joined. Safe to call twice.
++    void stop()
++    {
++        {
++            std::lock_guard<std::mutex> lk(m_JobMutex);
++            if (m_Quit) return;
++            m_Quit = true;
++        }
++        m_JobCv.notify_all();
++        if (m_Worker.joinable()) m_Worker.join();
++        std::map<uint64_t, std::shared_ptr<Stream>> all;
++        {
++            std::lock_guard<std::mutex> lk(m_Mutex);
++            all.swap(m_Streams);
++        }
++        for (auto& [id, s] : all) close(*s);
++        if (m_Throttled && m_Throttle) m_Throttle(false);
++        m_Throttled = false;
++    }
++
++private:
++    struct Stream
++    {
++        uint64_t hwnd = 0;
++        int channel = 0;
++        std::shared_ptr<rtc::DataChannel> dc;
++        std::unique_ptr<mw::native::Session> session;
++        std::atomic<uint32_t> frameId{0};
++        std::atomic<bool> needKey{true};
++        std::atomic<bool> live{true};
++        int64_t keyAskedMs = 0;
++    };
++
++    /// GeForce cards take eight encoder sessions; the display's is one.
++    static constexpr int kMaxStreams = 6;
++    /// Bytes waiting on a window's channel past which a frame is not queued.
++    static constexpr size_t kMaxBacklog = 3u << 20;
++    /// The still-screen floor of a window's session: a window that does not
++    /// change costs a few small frames a second.
++    static constexpr int kWindowFloorFps = 10;
++
++    static int64_t nowMs()
++    {
++        return std::chrono::duration_cast<std::chrono::milliseconds>(
++                   std::chrono::steady_clock::now().time_since_epoch())
++            .count();
++    }
++
++    void post(std::function<void()> job)
++    {
++        {
++            std::lock_guard<std::mutex> lk(m_JobMutex);
++            if (m_Quit) return;
++            m_Jobs.push_back(std::move(job));
++        }
++        m_JobCv.notify_one();
++    }
++
++    void work()
++    {
++        for (;;) {
++            std::function<void()> job;
++            {
++                std::unique_lock<std::mutex> lk(m_JobMutex);
++                m_JobCv.wait(lk, [this] { return m_Quit || !m_Jobs.empty(); });
++                if (m_Quit) return;
++                job = std::move(m_Jobs.front());
++                m_Jobs.pop_front();
++            }
++            try {
++                job();
++            } catch (const std::exception& e) {
++                qWarning() << "[Windows] stream job failed:" << e.what();
++            }
++        }
++    }
++
++    void say(const QJsonObject& o)
++    {
++        if (m_Say) m_Say(QJsonDocument(o).toJson(QJsonDocument::Compact).toStdString());
++    }
++
++    /// The open windows are @p want: streams for the new ones, the others ended.
++    void reconcile(const std::map<uint64_t, std::pair<int, int>>& want)
++    {
++        std::set<uint64_t> have;
++        {
++            std::lock_guard<std::mutex> lk(m_Mutex);
++            for (const auto& [id, s] : m_Streams) have.insert(id);
++        }
++        for (uint64_t id : have)
++            if (!want.count(id)) end(id, true);
++        for (const auto& [id, size] : want)
++            if (!have.count(id) && !m_Failed.count(id)) begin(id, size.first, size.second);
++        // The display's picture slows down only while every open window has
++        // its own: a window without one is still cut out of it.
++        bool all = !want.empty();
++        {
++            std::lock_guard<std::mutex> lk(m_Mutex);
++            for (const auto& [id, size] : want)
++                if (!m_Streams.count(id)) all = false;
++        }
++        if (all != m_Throttled && m_Throttle) {
++            m_Throttle(all);
++            m_Throttled = all;
++            qInfo() << "[Windows] display stream" << (all ? "slowed: every window has its own"
++                                                          : "back to normal");
++        }
++    }
++
++    void begin(uint64_t id, int width, int height)
++    {
++        {
++            std::lock_guard<std::mutex> lk(m_Mutex);
++            if (static_cast<int>(m_Streams.size()) >= kMaxStreams) {
++                fail(id, "demasiadas ventanas con video propio");
++                return;
++            }
++        }
++        auto s = std::make_shared<Stream>();
++        s->hwnd = id;
++        s->channel = nextChannel();
++        rtc::DataChannelInit init;
++        init.negotiated = true;
++        init.id = static_cast<uint16_t>(s->channel);
++        init.reliability.unordered = false;
++        init.reliability.maxPacketLifeTime = std::chrono::milliseconds(500);
++        try {
++            s->dc = m_Pc->createDataChannel("enlace-win-" + std::to_string(s->channel), init);
++        } catch (const std::exception& e) {
++            fail(id, std::string("canal: ") + e.what());
++            return;
++        }
++        // Rate: the setting shared by area, never under 4 Mb/s for a window
++        // (text at Retina needs it), never over the setting itself.
++        const double area = static_cast<double>(width) * height / (3840.0 * 2160.0);
++        int kbps = static_cast<int>(m_TotalKbps * area * 1.5);
++        if (kbps < 4000) kbps = 4000;
++        if (kbps > m_TotalKbps) kbps = m_TotalKbps;
++        std::weak_ptr<Stream> weak = s;
++        std::string error;
++        s->session = m_Factory(
++            id, width & ~1, height & ~1, kbps,
++            [this, weak](const mw::native::EncodedFrame& f) {
++                if (const auto st = weak.lock()) send(*st, f);
++            },
++            error);
++        if (!s->session || !s->session->start(error)) {
++            s->session.reset();
++            close(*s);
++            fail(id, error.empty() ? "no se pudo capturar la ventana" : error);
++            return;
++        }
++        s->session->setFrameFloorFps(kWindowFloorFps);
++        s->session->requestKeyframe();
++        {
++            std::lock_guard<std::mutex> lk(m_Mutex);
++            m_Streams[id] = s;
++        }
++        const mw::native::SessionInfo& info = s->session->info();
++        qInfo() << "[Windows] window" << id << "streams on channel" << s->channel << "at"
++                << info.width << "x" << info.height << "," << kbps << "kbps";
++        say(QJsonObject{{QStringLiteral("type"), QStringLiteral("win")},
++                        {QStringLiteral("op"), QStringLiteral("stream")},
++                        {QStringLiteral("id"), static_cast<double>(id)},
++                        {QStringLiteral("channel"), s->channel},
++                        {QStringLiteral("w"), info.width},
++                        {QStringLiteral("h"), info.height}});
++    }
++
++    void end(uint64_t id, bool tell)
++    {
++        m_Failed.erase(id);
++        std::shared_ptr<Stream> s;
++        {
++            std::lock_guard<std::mutex> lk(m_Mutex);
++            const auto it = m_Streams.find(id);
++            if (it == m_Streams.end()) return;
++            s = it->second;
++            m_Streams.erase(it);
++        }
++        close(*s);
++        qInfo() << "[Windows] window" << id << "stream ended";
++        if (tell)
++            say(QJsonObject{{QStringLiteral("type"), QStringLiteral("win")},
++                            {QStringLiteral("op"), QStringLiteral("streamend")},
++                            {QStringLiteral("id"), static_cast<double>(id)}});
++    }
++
++    void fail(uint64_t id, const std::string& why)
++    {
++        m_Failed.insert(id);
++        qWarning() << "[Windows] window" << id << "has no stream of its own:"
++                   << QString::fromStdString(why);
++        say(QJsonObject{{QStringLiteral("type"), QStringLiteral("win")},
++                        {QStringLiteral("op"), QStringLiteral("streamfail")},
++                        {QStringLiteral("id"), static_cast<double>(id)},
++                        {QStringLiteral("why"), QString::fromStdString(why)}});
++    }
++
++    static void close(Stream& s)
++    {
++        s.live = false;
++        if (s.session) {
++            s.session->stop();
++            s.session.reset();
++        }
++        if (s.dc) {
++            try {
++                s.dc->close();
++            } catch (const std::exception&) {}
++            s.dc.reset();
++        }
++    }
++
++    /// SCTP stream ids 16..255, never one just closed: a reused id may still
++    /// be resetting on the iPad's side.
++    int nextChannel()
++    {
++        const int c = 16 + (m_NextChannel++ % 240);
++        return c;
++    }
++
++    /// One encoded frame on the window's channel, as the video channel cuts it.
++    void send(Stream& s, const mw::native::EncodedFrame& f)
++    {
++        if (!s.live || !f.data || f.size == 0) return;
++        const auto dc = s.dc;
++        if (!dc || !dc->isOpen()) {
++            s.needKey = true;
++            return;
++        }
++        if (!f.keyframe && s.needKey) {
++            // Nothing to decode against: a keyframe, asked at most every 300 ms.
++            const int64_t now = nowMs();
++            if (now - s.keyAskedMs > 300 && s.session) {
++                s.keyAskedMs = now;
++                s.session->requestKeyframe();
++            }
++            return;
++        }
++        if (!f.keyframe && dc->bufferedAmount() > kMaxBacklog) {
++            s.needKey = true;
++            return;
++        }
++        const uint32_t id = s.frameId.fetch_add(1);
++        const uint32_t ts = static_cast<uint32_t>(nowMs());
++        try {
++            for (const framechunks::Chunk& c : framechunks::cut(f.data, f.size, f.keyframe, id, ts))
++                dc->send(c.data(), c.size());
++        } catch (const std::exception&) {
++            s.needKey = true;
++            return;
++        }
++        if (f.keyframe) s.needKey = false;
++    }
++
++    std::shared_ptr<rtc::PeerConnection> m_Pc;
++    Factory m_Factory;
++    Say m_Say;
++    Throttle m_Throttle;
++    const int m_TotalKbps;
++
++    std::mutex m_Mutex;  // m_Streams
++    std::map<uint64_t, std::shared_ptr<Stream>> m_Streams;
++    // Worker thread only:
++    std::set<uint64_t> m_Failed;
++    bool m_Throttled = false;
++    int m_NextChannel = 0;
++
++    std::mutex m_JobMutex;
++    std::condition_variable m_JobCv;
++    std::deque<std::function<void()>> m_Jobs;
++    bool m_Quit = false;
++    std::thread m_Worker;
++};
++
++} // namespace enlace
++
++#endif
 diff --git a/backend/src/streaming/EnlaceWindows.h b/backend/src/streaming/EnlaceWindows.h
 new file mode 100644
 index 0000000..eab6760
@@ -1743,3 +2448,135 @@ index 0000000..eab6760
 +}  // namespace enlace
 +
 +#endif
+diff --git a/backend/src/streaming/NativeMediaEngine.cpp b/backend/src/streaming/NativeMediaEngine.cpp
+index 0520ab3..89f5b70 100644
+--- a/backend/src/streaming/NativeMediaEngine.cpp
++++ b/backend/src/streaming/NativeMediaEngine.cpp
+@@ -343,6 +343,13 @@ void NativeMediaEngine::startCapture(const StartParams& params)
+     m_NameLinkDropsKey.store(config.tuning.nameLinkDrops, std::memory_order_release);
+     m_AudioSamplesPerFrame.store(config.tuning.audioFrameSamples(), std::memory_order_release);
+ 
++    {
++        std::lock_guard<std::mutex> lk(m_WindowBaseMutex);
++        m_WindowBase = config;
++    }
++    m_WindowsStreaming.store(false, std::memory_order_release);
++    m_ClientKbps.store(params.bitrateKbps, std::memory_order_relaxed);
++
+     std::string error;
+     // Opus packets, 5 ms each (10 or 20 under `audioframe=`), from the
+     // engine's audio thread. Emitted as the same signal the GameStream engine
+@@ -1168,9 +1175,61 @@ void NativeMediaEngine::setClientBitrate(int kbps)
+     }
+     // Nor above the administrator's (settings.json max_allowed_bitrate).
+     if (m_BitrateLimitKbps > 0 && kbps > m_BitrateLimitKbps) kbps = m_BitrateLimitKbps;
++    m_ClientKbps.store(kbps, std::memory_order_relaxed);
++    // Held back while Enlace's windows stream on their own; given back after.
++    if (m_WindowsStreaming.load(std::memory_order_acquire)) return;
+     if (m_Session) m_Session->setTargetBitrate(kbps);
+ }
+ 
++std::unique_ptr<mw::native::Session> NativeMediaEngine::createWindowSession(
++    uint64_t hwnd, int width, int height, int kbps, mw::native::VideoCallback onVideo,
++    std::string& error)
++{
++    mw::native::SessionConfig config;
++    {
++        std::lock_guard<std::mutex> lk(m_WindowBaseMutex);
++        if (!m_WindowBase || m_Subscriber) {
++            error = "no hay sesion de video en la que basarse";
++            return nullptr;
++        }
++        config = *m_WindowBase;
++    }
++    config.captureWindow = hwnd;
++    config.width = width;
++    config.height = height;
++    config.bitrateKbps = kbps;
++    config.bitrateFollowsFrame = false;
++    config.captureCursor = false;
++    config.followDisplayShape = false;
++    config.fitRequestedBox = false;
++    config.allowUpscale = false;
++    config.matchClientDisplay = false;
++    config.muteHostAudio = false;
++    config.mwsrZones = false;
++    config.onAudioAppChanged = nullptr;
++    config.onPadNumber = nullptr;
++    return mw::native::NativeHost::createSession(
++        config, std::move(onVideo), nullptr, nullptr, nullptr,
++        [hwnd](const std::string& reason) {
++            qInfo().noquote() << "[NativeMediaEngine] window" << hwnd
++                              << "session ended:" << QString::fromStdString(reason);
++        },
++        error);
++}
++
++void NativeMediaEngine::setWindowsStreaming(bool on)
++{
++    if (m_Subscriber) return;
++    m_WindowsStreaming.store(on, std::memory_order_release);
++    if (!m_Session) return;
++    // A few frames a second keep the session alive and the cut-out ready
++    // should a window lose its own stream; the rate goes to the windows.
++    m_Session->setClientFpsCap(on ? 5 : 0);
++    const int kbps = m_ClientKbps.load(std::memory_order_relaxed);
++    m_Session->setTargetBitrate(on ? 3000 : (kbps > 0 ? kbps : 20000));
++    if (!on) m_Session->requestKeyframe();
++}
++
+ bool NativeMediaEngine::referenceInvalidation() const
+ {
+     // Never on the shared feed: a repair aimed at one guest's loss would be
+diff --git a/backend/src/streaming/NativeMediaEngine.h b/backend/src/streaming/NativeMediaEngine.h
+index 052a560..ac9b66f 100644
+--- a/backend/src/streaming/NativeMediaEngine.h
++++ b/backend/src/streaming/NativeMediaEngine.h
+@@ -33,6 +33,7 @@
+ #include <functional>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ 
+ namespace mw::native {
+ class Session;
+@@ -452,6 +453,24 @@ public:
+     /// bitrate; safe from any thread.
+     void setClientBitrate(int kbps);
+ 
++    /// Enlace's windows mode: a session of its own for one window of the
++    /// host (SessionConfig::captureWindow), made from this session's own
++    /// settings — codec, encoder, tuning — at the window's size and @p kbps.
++    /// Pictures only: no input, audio, pads or pointer, which stay this
++    /// session's. Not started. Null, with @p error, before startCapture or on
++    /// the guests' feed. Safe from any thread.
++    std::unique_ptr<mw::native::Session> createWindowSession(uint64_t hwnd, int width, int height,
++                                                             int kbps,
++                                                             mw::native::VideoCallback onVideo,
++                                                             std::string& error);
++
++    /// Every open window streams on its own: this session's picture slowed to
++    /// a trickle (true), or back to what the client asked (false). Safe from
++    /// any thread.
++    void setWindowsStreaming(bool on);
++    /// The client's bitrate as it stands, for sharing among the windows.
++    int clientBitrateKbps() const { return m_ClientKbps.load(std::memory_order_relaxed); }
++
+     /// A human-readable description of what the session settled on, for the
+     /// session log: "NVIDIA GeForce RTX 4070 · NVENC HEVC 4:4:4". Empty until
+     /// the session has started.
+@@ -544,6 +563,14 @@ private:
+ 
+     std::unique_ptr<mw::native::Session> m_Session;
+ 
++    /// Enlace: the settings this session started with, the windows' sessions
++    /// made from them (createWindowSession); the client's last bitrate, held
++    /// back while the windows stream on their own (setWindowsStreaming).
++    std::mutex m_WindowBaseMutex;
++    std::optional<mw::native::SessionConfig> m_WindowBase;
++    std::atomic<bool> m_WindowsStreaming{false};
++    std::atomic<int> m_ClientKbps{0};
++
+     /// The session's CaptureHold verdict, kept past the session for the
+     /// worker's last word to the server (captureHoldReport).
+     QJsonObject m_CaptureHold;
