@@ -56,6 +56,7 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
   private let placeholder = PlaceholderView()
   private let soft = SoftKeyboard()
   private let bar = TouchBar()
+  private let titleBar = WindowTitleBar()
   private var layout: PcWindowLayout?
   /// Region dibujada -> region del lienzo, de arriba abajo (las emergentes primero).
   private var hits: [CanvasRegion] = []
@@ -135,6 +136,7 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
     stage.isMultipleTouchEnabled = true
     view.addSubview(stage)
     view.addSubview(placeholder)
+    view.addSubview(titleBar)
     view.addSubview(soft)
     view.addSubview(bar)
     if modal { view.addSubview(closeButton) }
@@ -150,6 +152,8 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
       if !shown { self?.stage.becomeFirstResponder() }
     }
     bar.onAction = { [weak self] in self?.barAction($0) }
+    titleBar.onAction = { [weak self] in self?.barAction($0) }
+    titleBar.show(hub.infos[id] ?? [:])
     bar.alpha = 0
     stage.addInteraction(UIPointerInteraction(delegate: self))
     gestures()
@@ -182,6 +186,16 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
     let bottom = min(safe.maxY, kb > safe.minY ? kb : safe.maxY) - 12
     bar.frame = CGRect(x: (b.width - s.width) / 2, y: bottom - s.height, width: s.width, height: s.height)
     if modal { closeButton.frame = CGRect(x: safe.minX + 12, y: safe.minY + 8, width: 36, height: 36) }
+    // Los controles de ventana de iPadOS van dentro de una barra de titulo,
+    // como en las apps del sistema, y no sobre un hueco vacio.
+    let top = area.minY - b.minY
+    titleBar.isHidden = modal || top < 20
+    titleBar.frame = CGRect(x: 0, y: 0, width: b.width, height: max(top, 0))
+    if #available(iOS 26.0, *) {
+      titleBar.leadingInset = view.layoutGuide(for: .safeArea(cornerAdaptation: .horizontal)).layoutFrame.minX
+    } else {
+      titleBar.leadingInset = view.safeAreaInsets.left
+    }
     [target, own].compactMap { $0 }.forEach(fit)
     place()
     // El PC sigue el tamaño de la ventana del iPad, cuando deja de cambiar.
@@ -231,6 +245,7 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
 
   func hubChanged() {
     placeholder.info = hub.infos[id] ?? placeholder.info
+    titleBar.show(placeholder.info)
     switch hub.state {
     case "ready":
       if layout == nil || !hub.framed { placeholder.show(.loading("Abriendo la ventana…")) } else { reveal() }
@@ -247,7 +262,10 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
     guard let l else { return }
     let first = layout == nil
     layout = l
-    if !l.title.isEmpty, view.window?.windowScene?.title != l.title { view.window?.windowScene?.title = l.title }
+    if !l.title.isEmpty, view.window?.windowScene?.title != l.title {
+      view.window?.windowScene?.title = l.title
+      titleBar.title = l.title
+    }
     place()
     if first { reveal() }
   }
@@ -741,6 +759,95 @@ final class PlaceholderView: UIView {
     a.repeatCount = .infinity
     a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
     icon.layer.add(a, forKey: "breathe")
+  }
+}
+
+/// La barra de titulo de una ventana del PC: el icono y el nombre del programa,
+/// a la derecha de los controles de ventana de iPadOS, y un menu con lo que la
+/// ventana del PC no tiene en el iPad (teclado, teclas, cerrarla en el PC).
+final class WindowTitleBar: UIView {
+  var onAction: ((TouchBar.Action) -> Void)?
+  /// Donde terminan los controles de ventana: nada se dibuja a su izquierda.
+  var leadingInset: CGFloat = 0 { didSet { if leadingInset != oldValue { setNeedsLayout() } } }
+  var title: String {
+    get { label.text ?? "" }
+    set {
+      guard label.text != newValue else { return }
+      label.text = newValue
+      setNeedsLayout()
+    }
+  }
+  private let icon = UIImageView()
+  private let label = UILabel()
+  private let line = UIView()
+  private lazy var more: UIButton = {
+    var c = UIButton.Configuration.plain()
+    c.image = UIImage(systemName: "ellipsis.circle")
+    c.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 17, weight: .regular)
+    c.baseForegroundColor = UIColor.white.withAlphaComponent(0.75)
+    c.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 6)
+    let b = UIButton(configuration: c)
+    b.accessibilityLabel = "Opciones de la ventana"
+    b.showsMenuAsPrimaryAction = true
+    b.isPointerInteractionEnabled = true
+    b.menu = UIMenu(children: [
+      UIAction(title: "Teclado", image: UIImage(systemName: "keyboard")) { [weak self] _ in self?.onAction?(.keyboard) },
+      UIMenu(title: "Teclas", image: UIImage(systemName: "command"), children: [
+        UIAction(title: "Esc", image: UIImage(systemName: "escape")) { [weak self] _ in self?.onAction?(.escape) },
+        UIAction(title: "Tab", image: UIImage(systemName: "arrow.right.to.line")) { [weak self] _ in self?.onAction?(.tab) },
+        UIAction(title: "Tecla Windows", image: UIImage(systemName: "square.grid.2x2")) { [weak self] _ in self?.onAction?(.windows) },
+        UIAction(title: "Suprimir", image: UIImage(systemName: "delete.right")) { [weak self] _ in self?.onAction?(.delete) },
+      ]),
+      UIMenu(options: .displayInline, children: [
+        UIAction(title: "Cerrar la ventana en el PC", image: UIImage(systemName: "xmark.rectangle"), attributes: .destructive) {
+          [weak self] _ in self?.onAction?(.closeOnPc)
+        }
+      ]),
+    ])
+    return b
+  }()
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    backgroundColor = UIColor(white: 0.11, alpha: 1)
+    icon.contentMode = .scaleAspectFit
+    icon.tintColor = .secondaryLabel
+    label.font = .systemFont(ofSize: 13, weight: .semibold)
+    label.textColor = UIColor.white.withAlphaComponent(0.85)
+    label.lineBreakMode = .byTruncatingTail
+    line.backgroundColor = UIColor.white.withAlphaComponent(0.08)
+    [icon, label, line, more].forEach(addSubview)
+    isAccessibilityElement = false
+    label.accessibilityTraits = .header
+  }
+
+  required init?(coder: NSCoder) { fatalError() }
+
+  func show(_ info: [String: Any]) {
+    if let s = info["icon"] as? String, let d = Data(base64Encoded: s), let i = UIImage(data: d) {
+      icon.image = i
+    } else {
+      icon.image = UIImage(systemName: "macwindow")
+    }
+    if let t = info["title"] as? String, !t.isEmpty, label.text?.isEmpty ?? true { title = t }
+    setNeedsLayout()
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    let b = bounds, scale = window?.screen.scale ?? 2
+    line.frame = CGRect(x: 0, y: b.height - 1 / scale, width: b.width, height: 1 / scale)
+    let m = more.sizeThatFits(b.size)
+    more.frame = CGRect(x: b.width - m.width - 10, y: (b.height - m.height) / 2, width: m.width, height: m.height)
+    // El titulo centrado en la ventana, salvo que choque con los controles o el menu.
+    let side: CGFloat = 16, gap: CGFloat = 7
+    let lo = leadingInset + 12, hi = more.frame.minX - 8
+    let room = max(0, hi - lo - side - gap)
+    let w = min(label.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: b.height)).width, room)
+    let row = side + gap + w
+    let x = min(max((b.width - row) / 2, lo), hi - row)
+    icon.frame = CGRect(x: x, y: (b.height - side) / 2, width: side, height: side)
+    label.frame = CGRect(x: x + side + gap, y: 0, width: w, height: b.height)
   }
 }
 

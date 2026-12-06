@@ -1,11 +1,21 @@
 diff --git a/backend/native-host/CMakeLists.txt b/backend/native-host/CMakeLists.txt
-index 2fa6b3b..21f387e 100644
+index 2fa6b3b..8854b6d 100644
 --- a/backend/native-host/CMakeLists.txt
 +++ b/backend/native-host/CMakeLists.txt
-@@ -149,6 +149,9 @@ if(WIN32)
+@@ -70,6 +70,7 @@ if(WIN32)
+         src/platform/windows/d3d12/DdaInterop.cpp
+         src/capture/windows/DxgiDuplication.cpp
+         src/capture/windows/WgcCapture.cpp
++        src/capture/windows/WgcHelperCapture.cpp
+         src/capture/windows/CursorShape.cpp
+         src/capture/windows/Win32Cursor.cpp
+         src/convert/windows/ColorConvert.cpp
+@@ -148,7 +149,10 @@ if(WIN32)
+     # dwmapi: the compositor's timing, read by the bench's click trace only.
      target_link_libraries(mw-native-host PRIVATE dxgi d3d11 d3d12 d3dcompiler user32 gdi32 setupapi
                                                   avrt ole32 oleaut32 runtimeobject mfuuid
-                                                  strmiids dwmapi wtsapi32 imm32
+-                                                 strmiids dwmapi wtsapi32 imm32
++                                                 strmiids dwmapi wtsapi32 imm32 userenv
 +                                                 # winmm: timeBeginPeriod, the
 +                                                 # still-screen floor's 1 ms clock.
 +                                                 winmm
@@ -32,6 +42,33 @@ index 09ce5f7..67a4d3f 100644
      /// The client's display refresh, in millihertz, when the browser measured
      /// one. Zero means "unknown". Read together with clientVsync: a client
      /// that presents on its vsync gets a stream cadence that is an integer
+diff --git a/backend/native-host/include/mw/native/WindowCaptureHelper.h b/backend/native-host/include/mw/native/WindowCaptureHelper.h
+new file mode 100644
+index 0000000..024b1f5
+--- /dev/null
++++ b/backend/native-host/include/mw/native/WindowCaptureHelper.h
+@@ -0,0 +1,21 @@
++#pragma once
++
++// Enlace: a window's picture taken in the signed-in user's own process.
++//
++// Windows.Graphics.Capture refuses a SYSTEM process outright (IsSupported
++// answers 0x80070424: the per-user capture service has no instance for
++// SYSTEM), and the stream worker runs as SYSTEM to follow the secure desktop.
++// So the worker starts its own executable again, as the user, with
++// --enlace-window-capture: that process captures the window and copies each
++// frame into textures shared with the worker (see WgcHelperCapture.h).
++
++namespace mw::native {
++
++/// True when this process was started as the helper.
++bool isWindowCaptureHelper(int argc, char* argv[]);
++
++/// The helper's whole life: returns its exit code. Call it before anything
++/// else (no Qt, no log file, no instance lock).
++int runWindowCaptureHelper(int argc, char* argv[]);
++
++} // namespace mw::native
 diff --git a/backend/native-host/src/audio/windows/WasapiLoopback.cpp b/backend/native-host/src/audio/windows/WasapiLoopback.cpp
 index 4fa83b5..588bd9a 100644
 --- a/backend/native-host/src/audio/windows/WasapiLoopback.cpp
@@ -206,6 +243,666 @@ index 7c2a643..3437783 100644
  
      Microsoft::WRL::ComPtr<ID3D11Device> m_Device;
      Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_Context;
+diff --git a/backend/native-host/src/capture/windows/WgcHelperCapture.cpp b/backend/native-host/src/capture/windows/WgcHelperCapture.cpp
+new file mode 100644
+index 0000000..3062190
+--- /dev/null
++++ b/backend/native-host/src/capture/windows/WgcHelperCapture.cpp
+@@ -0,0 +1,548 @@
++#include "WgcHelperCapture.h"
++
++#include "WgcCapture.h"
++#include "../../core/Log.h"
++#include "mw/native/WindowCaptureHelper.h"
++
++#include <roapi.h>
++#include <userenv.h>
++#include <wtsapi32.h>
++
++#include <chrono>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++using Microsoft::WRL::ComPtr;
++
++namespace mw::native::capture {
++namespace {
++
++constexpr const char* kVerb = "--enlace-window-capture";
++
++int64_t steadyNowUs()
++{
++    return std::chrono::duration_cast<std::chrono::microseconds>(
++               std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++}
++
++std::string hex(HRESULT hr)
++{
++    char b[16];
++    std::snprintf(b, sizeof(b), "0x%08lX", static_cast<unsigned long>(hr));
++    return b;
++}
++
++bool readAll(HANDLE h, void* to, DWORD size)
++{
++    auto* p = static_cast<char*>(to);
++    while (size > 0) {
++        DWORD n = 0;
++        if (!::ReadFile(h, p, size, &n, nullptr) || n == 0) return false;
++        p += n;
++        size -= n;
++    }
++    return true;
++}
++
++bool writeAll(HANDLE h, const void* from, DWORD size)
++{
++    const auto* p = static_cast<const char*>(from);
++    while (size > 0) {
++        DWORD n = 0;
++        if (!::WriteFile(h, p, size, &n, nullptr) || n == 0) return false;
++        p += n;
++        size -= n;
++    }
++    return true;
++}
++
++ComPtr<IDXGIAdapter1> adapterOf(uint64_t luid)
++{
++    ComPtr<IDXGIFactory1> factory;
++    if (FAILED(::CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) return nullptr;
++    ComPtr<IDXGIAdapter1> adapter;
++    for (UINT i = 0; factory->EnumAdapters1(i, adapter.ReleaseAndGetAddressOf()) != DXGI_ERROR_NOT_FOUND; ++i) {
++        DXGI_ADAPTER_DESC1 desc = {};
++        if (FAILED(adapter->GetDesc1(&desc))) continue;
++        const uint64_t id = (static_cast<uint64_t>(desc.AdapterLuid.HighPart) << 32) |
++                            static_cast<uint32_t>(desc.AdapterLuid.LowPart);
++        if (id == luid) return adapter;
++    }
++    return nullptr;
++}
++
++// ── The helper's side ───────────────────────────────────────────────────────
++
++struct HelperRing
++{
++    ComPtr<ID3D11Texture2D> textures[3];
++    ComPtr<IDXGIKeyedMutex> mutexes[3];
++    int width = 0;
++    int height = 0;
++    uint32_t generation = 0;
++};
++
++HANDLE g_Out = nullptr;
++
++void say(const HelperRecord& r)
++{
++    if (!writeAll(g_Out, &r, sizeof(r))) ::ExitProcess(0);
++}
++
++void sayFailed(const std::string& why)
++{
++    HelperRecord r;
++    r.kind = HelperRecord::Failed;
++    r.index = static_cast<uint32_t>(why.size());
++    say(r);
++    if (!why.empty() && !writeAll(g_Out, why.data(), static_cast<DWORD>(why.size()))) ::ExitProcess(0);
++}
++
++/// A new ring of shared textures at w x h, announced to the worker. The NT
++/// handles stay open for the life of the helper: the worker duplicates them
++/// whenever it reads the message, maybe after a newer ring was made.
++bool makeRing(ID3D11Device* device, int w, int h, HelperRing& ring, std::string& error)
++{
++    ComPtr<ID3D11Device> dev(device);
++    HelperRecord r;
++    r.kind = HelperRecord::Ring;
++    r.generation = ring.generation + 1;
++    r.width = w;
++    r.height = h;
++    HelperRing next;
++    next.width = w;
++    next.height = h;
++    next.generation = r.generation;
++    for (int i = 0; i < 3; ++i) {
++        D3D11_TEXTURE2D_DESC d = {};
++        d.Width = static_cast<UINT>(w);
++        d.Height = static_cast<UINT>(h);
++        d.MipLevels = 1;
++        d.ArraySize = 1;
++        d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++        d.SampleDesc.Count = 1;
++        d.Usage = D3D11_USAGE_DEFAULT;
++        d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
++        d.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
++        HRESULT hr = dev->CreateTexture2D(&d, nullptr, next.textures[i].GetAddressOf());
++        if (FAILED(hr)) {
++            error = "could not make a shared texture (" + hex(hr) + ")";
++            return false;
++        }
++        ComPtr<IDXGIResource1> res;
++        HANDLE handle = nullptr;
++        if (FAILED(next.textures[i].As(&res)) || FAILED(next.textures[i].As(&next.mutexes[i])) ||
++            FAILED(hr = res->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
++                                                nullptr, &handle))) {
++            error = "could not share a texture (" + hex(hr) + ")";
++            return false;
++        }
++        r.handles[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
++    }
++    ring = std::move(next);
++    say(r);
++    return true;
++}
++
++} // namespace
++
++// ── The worker's side ───────────────────────────────────────────────────────
++
++WgcHelperCapture::WgcHelperCapture(uint64_t adapterLuid, HWND window)
++    : m_AdapterLuid(adapterLuid), m_Window(window)
++{
++}
++
++WgcHelperCapture::~WgcHelperCapture() { stop(); }
++
++bool WgcHelperCapture::launch(std::string& error)
++{
++    std::vector<wchar_t> exe(32768);
++    const DWORD n = ::GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
++    if (n == 0 || n >= exe.size()) {
++        error = "could not find this executable";
++        return false;
++    }
++    std::wstring cmd = L"\"" + std::wstring(exe.data(), n) + L"\" --enlace-window-capture " +
++                       std::to_wstring(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(m_Window))) +
++                       L" " + std::to_wstring(m_AdapterLuid);
++
++    SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
++    HANDLE outRead = nullptr, outWrite = nullptr, inRead = nullptr, inWrite = nullptr;
++    if (!::CreatePipe(&outRead, &outWrite, &sa, 0)) {
++        error = "could not make a pipe";
++        return false;
++    }
++    if (!::CreatePipe(&inRead, &inWrite, &sa, 0)) {
++        ::CloseHandle(outRead);
++        ::CloseHandle(outWrite);
++        error = "could not make a pipe";
++        return false;
++    }
++    ::SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
++    ::SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0);
++
++    // Only these two handles go to the helper, whatever else this process has open.
++    SIZE_T size = 0;
++    ::InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
++    std::vector<char> buffer(size);
++    auto* list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
++    HANDLE inherit[2] = {outWrite, inRead};
++    bool listed = ::InitializeProcThreadAttributeList(list, 1, 0, &size) &&
++                  ::UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit,
++                                              sizeof(inherit), nullptr, nullptr);
++
++    STARTUPINFOEXW si = {};
++    si.StartupInfo.cb = sizeof(si);
++    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
++    si.StartupInfo.hStdInput = inRead;
++    si.StartupInfo.hStdOutput = outWrite;
++    si.StartupInfo.hStdError = nullptr;
++    wchar_t desktop[] = L"winsta0\\default";
++    si.StartupInfo.lpDesktop = desktop;
++    if (listed) si.lpAttributeList = list;
++    const DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | (listed ? EXTENDED_STARTUPINFO_PRESENT : 0);
++
++    PROCESS_INFORMATION pi = {};
++    BOOL created = FALSE;
++    DWORD session = 0;
++    HANDLE user = nullptr;
++    // As SYSTEM: the signed-in user of this session. Anyone else is that user already.
++    if (::ProcessIdToSessionId(::GetCurrentProcessId(), &session) && ::WTSQueryUserToken(session, &user)) {
++        HANDLE primary = nullptr;
++        if (::DuplicateTokenEx(user, TOKEN_ALL_ACCESS, nullptr, SecurityIdentification, TokenPrimary, &primary)) {
++            void* env = nullptr;
++            ::CreateEnvironmentBlock(&env, primary, FALSE);
++            created = ::CreateProcessAsUserW(primary, nullptr, cmd.data(), nullptr, nullptr, TRUE, flags, env,
++                                             nullptr, &si.StartupInfo, &pi);
++            if (!created) error = "CreateProcessAsUser failed (" + std::to_string(::GetLastError()) + ")";
++            if (env) ::DestroyEnvironmentBlock(env);
++            ::CloseHandle(primary);
++        } else {
++            error = "could not take the user's token (" + std::to_string(::GetLastError()) + ")";
++        }
++        ::CloseHandle(user);
++    } else {
++        created = ::CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, flags, nullptr, nullptr,
++                                   &si.StartupInfo, &pi);
++        if (!created) error = "CreateProcess failed (" + std::to_string(::GetLastError()) + ")";
++    }
++    if (listed) ::DeleteProcThreadAttributeList(list);
++    ::CloseHandle(outWrite);
++    ::CloseHandle(inRead);
++    if (!created) {
++        ::CloseHandle(outRead);
++        ::CloseHandle(inWrite);
++        return false;
++    }
++    ::CloseHandle(pi.hThread);
++    m_Process = pi.hProcess;
++    m_Out = outRead;
++    m_In = inWrite;
++    return true;
++}
++
++void WgcHelperCapture::readLoop()
++{
++    for (;;) {
++        HelperRecord r;
++        if (!readAll(m_Out, &r, sizeof(r))) break;
++        if (r.kind == HelperRecord::Failed) {
++            std::string text(r.index < 4096 ? r.index : 0, '\0');
++            if (!text.empty() && !readAll(m_Out, text.data(), static_cast<DWORD>(text.size()))) break;
++            std::lock_guard<std::mutex> lk(m_Mutex);
++            m_Failure = text;
++            continue;
++        }
++        {
++            std::lock_guard<std::mutex> lk(m_Mutex);
++            if (r.kind == HelperRecord::Ring) {
++                m_Ring = r;
++                m_HaveRing = true;
++                m_Pending = -1;
++            } else if (r.kind == HelperRecord::Frame) {
++                m_Pending = static_cast<int>(r.index % 3);
++                m_PendingGeneration = r.generation;
++            }
++        }
++        m_Cv.notify_all();
++    }
++    {
++        std::lock_guard<std::mutex> lk(m_Mutex);
++        m_Dead = true;
++    }
++    m_Cv.notify_all();
++}
++
++bool WgcHelperCapture::openRing(const HelperRecord& ring, std::string& error)
++{
++    ComPtr<ID3D11Texture2D> textures[3];
++    ComPtr<IDXGIKeyedMutex> mutexes[3];
++    for (int i = 0; i < 3; ++i) {
++        HANDLE mine = nullptr;
++        if (!::DuplicateHandle(m_Process, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(ring.handles[i])),
++                               ::GetCurrentProcess(), &mine, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
++            error = "could not take the helper's texture (" + std::to_string(::GetLastError()) + ")";
++            return false;
++        }
++        const HRESULT hr = m_Device1->OpenSharedResource1(mine, IID_PPV_ARGS(textures[i].GetAddressOf()));
++        ::CloseHandle(mine);
++        if (FAILED(hr) || FAILED(textures[i].As(&mutexes[i]))) {
++            error = "could not open the helper's texture (" + hex(hr) + ")";
++            return false;
++        }
++    }
++    for (int i = 0; i < 3; ++i) {
++        m_Textures[i] = textures[i];
++        m_Mutexes[i] = mutexes[i];
++    }
++    m_Generation = ring.generation;
++    m_Width = ring.width;
++    m_Height = ring.height;
++    return true;
++}
++
++bool WgcHelperCapture::start(std::string& error)
++{
++    stop();
++    if (!::IsWindow(m_Window)) {
++        error = "that window is gone";
++        return false;
++    }
++    ComPtr<IDXGIAdapter1> adapter = adapterOf(m_AdapterLuid);
++    if (!adapter) {
++        error = "the GPU is no longer present";
++        return false;
++    }
++    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
++    HRESULT hr = ::D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
++                                     D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
++                                     m_Device.ReleaseAndGetAddressOf(), nullptr, m_Context.ReleaseAndGetAddressOf());
++    if (FAILED(hr) || FAILED(m_Device.As(&m_Device1))) {
++        error = "could not create a D3D11 device on that GPU (" + hex(hr) + ")";
++        return false;
++    }
++    if (!launch(error)) return false;
++    m_Reader = std::thread([this] { readLoop(); });
++
++    HelperRecord ring;
++    {
++        std::unique_lock<std::mutex> lk(m_Mutex);
++        m_Cv.wait_for(lk, std::chrono::seconds(8), [this] { return m_HaveRing || m_Dead; });
++        if (!m_HaveRing) {
++            error = m_Failure.empty() ? std::string("the capture helper did not answer") : m_Failure;
++            lk.unlock();
++            stop();
++            return false;
++        }
++        ring = m_Ring;
++        m_HaveRing = false;
++    }
++    if (!openRing(ring, error)) {
++        stop();
++        return false;
++    }
++    RECT r = {};
++    if (::GetWindowRect(m_Window, &r)) {
++        m_DesktopRect.left = r.left;
++        m_DesktopRect.top = r.top;
++        m_DesktopRect.right = r.right;
++        m_DesktopRect.bottom = r.bottom;
++    }
++    log::info("[native] Enlace: window captured by a helper as the signed-in user: " + std::to_string(m_Width) +
++              "x" + std::to_string(m_Height));
++    return true;
++}
++
++AcquireStatus WgcHelperCapture::acquire(int timeoutMs, CapturedFrame& frame)
++{
++    if (m_Held >= 0) release();
++    HelperRecord ring;
++    bool newRing = false, dead = false;
++    int slot = -1;
++    uint32_t generation = 0;
++    {
++        std::unique_lock<std::mutex> lk(m_Mutex);
++        m_Cv.wait_for(lk, std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 0),
++                      [this] { return m_Pending >= 0 || m_HaveRing || m_Dead; });
++        if (m_HaveRing) {
++            ring = m_Ring;
++            m_HaveRing = false;
++            newRing = true;
++        }
++        slot = m_Pending;
++        generation = m_PendingGeneration;
++        m_Pending = -1;
++        dead = m_Dead;
++    }
++    if (newRing && ring.generation != m_Generation) {
++        // Another size: the session restarts the capture and streams at it.
++        if (ring.width != m_Width || ring.height != m_Height) return AcquireStatus::Lost;
++        std::string error;
++        if (!openRing(ring, error)) {
++            log::warning("[native] Enlace: " + error);
++            return AcquireStatus::Lost;
++        }
++    }
++    if (slot < 0) {
++        if (dead) {
++            std::lock_guard<std::mutex> lk(m_Mutex);
++            if (!m_Failure.empty()) log::warning("[native] Enlace: the capture helper said: " + m_Failure);
++            return AcquireStatus::Lost;
++        }
++        return AcquireStatus::Timeout;
++    }
++    if (generation != m_Generation || !m_Mutexes[slot]) return AcquireStatus::Timeout;
++    const HRESULT hr = m_Mutexes[slot]->AcquireSync(1, 100);
++    if (hr == static_cast<HRESULT>(WAIT_TIMEOUT)) return AcquireStatus::Timeout;
++    if (hr != S_OK) return AcquireStatus::Lost;
++    m_Held = slot;
++    frame = CapturedFrame{};
++    frame.texture = m_Textures[slot].Get();
++    frame.capturedUs = steadyNowUs();
++    frame.presentUs = frame.capturedUs;
++    return AcquireStatus::Ok;
++}
++
++void WgcHelperCapture::release()
++{
++    if (m_Held < 0) return;
++    if (m_Mutexes[m_Held]) m_Mutexes[m_Held]->ReleaseSync(0);
++    m_Held = -1;
++}
++
++void WgcHelperCapture::stop()
++{
++    release();
++    if (m_In) {
++        ::CloseHandle(m_In);
++        m_In = nullptr;
++    }
++    if (m_Process) {
++        if (::WaitForSingleObject(m_Process, 1000) != WAIT_OBJECT_0) ::TerminateProcess(m_Process, 0);
++    }
++    if (m_Reader.joinable()) m_Reader.join();
++    if (m_Process) {
++        ::CloseHandle(m_Process);
++        m_Process = nullptr;
++    }
++    if (m_Out) {
++        ::CloseHandle(m_Out);
++        m_Out = nullptr;
++    }
++    for (int i = 0; i < 3; ++i) {
++        m_Textures[i].Reset();
++        m_Mutexes[i].Reset();
++    }
++    std::lock_guard<std::mutex> lk(m_Mutex);
++    m_HaveRing = false;
++    m_Pending = -1;
++    m_Dead = false;
++    m_Failure.clear();
++    m_Generation = 0;
++}
++
++} // namespace mw::native::capture
++
++// ── The helper process ──────────────────────────────────────────────────────
++
++namespace mw::native {
++
++bool isWindowCaptureHelper(int argc, char* argv[])
++{
++    return argc >= 2 && argv[1] && std::strcmp(argv[1], capture::kVerb) == 0;
++}
++
++int runWindowCaptureHelper(int argc, char* argv[])
++{
++    using namespace capture;
++    if (argc < 4) return 2;
++    const HWND window = reinterpret_cast<HWND>(static_cast<uintptr_t>(::_strtoui64(argv[2], nullptr, 10)));
++    const uint64_t luid = ::_strtoui64(argv[3], nullptr, 10);
++    g_Out = ::GetStdHandle(STD_OUTPUT_HANDLE);
++    const HANDLE in = ::GetStdHandle(STD_INPUT_HANDLE);
++    if (!g_Out || g_Out == INVALID_HANDLE_VALUE) return 3;
++    // The worker closes its end of stdin to stop us, or dies: either way, so do we.
++    std::thread([in] {
++        char b[64];
++        DWORD n = 0;
++        while (in && in != INVALID_HANDLE_VALUE && ::ReadFile(in, b, sizeof(b), &n, nullptr) && n > 0) {
++        }
++        ::ExitProcess(0);
++    }).detach();
++    ::RoInitialize(RO_INIT_MULTITHREADED);
++
++    WgcCapture cap(luid, 0);
++    cap.setWindow(window);
++    std::string error;
++    if (!cap.start(error)) {
++        sayFailed(error);
++        return 1;
++    }
++    HelperRing ring;
++    if (!makeRing(cap.device(), cap.width(), cap.height(), ring, error)) {
++        sayFailed(error);
++        return 1;
++    }
++    unsigned next = 0;
++    int restarts = 0;
++    for (;;) {
++        CapturedFrame f;
++        const AcquireStatus s = cap.acquire(250, f);
++        if (s == AcquireStatus::Ok) {
++            restarts = 0;
++            D3D11_TEXTURE2D_DESC d = {};
++            f.texture->GetDesc(&d);
++            if (static_cast<int>(d.Width) != ring.width || static_cast<int>(d.Height) != ring.height) {
++                if (!makeRing(cap.device(), static_cast<int>(d.Width), static_cast<int>(d.Height), ring, error)) {
++                    cap.release();
++                    sayFailed(error);
++                    return 1;
++                }
++            }
++            // A free slot, or one the worker never took (it only wants the newest).
++            int slot = -1;
++            for (unsigned k = 0; k < 3 && slot < 0; ++k) {
++                const unsigned i = (next + k) % 3;
++                if (ring.mutexes[i]->AcquireSync(0, 0) == S_OK || ring.mutexes[i]->AcquireSync(1, 0) == S_OK)
++                    slot = static_cast<int>(i);
++            }
++            if (slot >= 0) {
++                cap.context()->CopyResource(ring.textures[slot].Get(), f.texture);
++                ring.mutexes[slot]->ReleaseSync(1);
++                HelperRecord r;
++                r.kind = HelperRecord::Frame;
++                r.generation = ring.generation;
++                r.width = ring.width;
++                r.height = ring.height;
++                r.index = static_cast<uint32_t>(slot);
++                say(r);
++                next = static_cast<unsigned>(slot) + 1;
++            }
++            cap.release();
++        } else if (s == AcquireStatus::Lost || s == AcquireStatus::Failed) {
++            // Resized (or the compositor started over): capture it again.
++            cap.stop();
++            if (!::IsWindow(window)) {
++                sayFailed("that window is gone");
++                return 0;
++            }
++            if (!cap.start(error)) {
++                if (++restarts > 20) {
++                    sayFailed(error);
++                    return 1;
++                }
++                ::Sleep(150);
++                continue;
++            }
++            if (!makeRing(cap.device(), cap.width(), cap.height(), ring, error)) {
++                sayFailed(error);
++                return 1;
++            }
++        }
++    }
++}
++
++} // namespace mw::native
+diff --git a/backend/native-host/src/capture/windows/WgcHelperCapture.h b/backend/native-host/src/capture/windows/WgcHelperCapture.h
+new file mode 100644
+index 0000000..d194e91
+--- /dev/null
++++ b/backend/native-host/src/capture/windows/WgcHelperCapture.h
+@@ -0,0 +1,100 @@
++#pragma once
++
++#include "IWindowsCapture.h"
++
++#include <d3d11_1.h>
++#include <dxgi1_2.h>
++#include <windows.h>
++#include <wrl/client.h>
++
++#include <atomic>
++#include <condition_variable>
++#include <cstdint>
++#include <mutex>
++#include <string>
++#include <thread>
++
++// Enlace: one window captured by a helper process that runs as the signed-in
++// user (see mw/native/WindowCaptureHelper.h for why). The helper owns a ring of
++// three textures, shared by NT handle and guarded by keyed mutexes (key 1: a
++// frame for the worker, key 0: free for the helper). It says on its stdout
++// which ring it uses and which slot holds each new frame; this side opens the
++// ring on its own device and hands those textures to the session as frames.
++
++namespace mw::native::capture {
++
++/// One message from the helper. Fixed size, so the pipe needs no framing.
++struct HelperRecord
++{
++    enum Kind : uint32_t { Ring = 1, Frame = 2, Failed = 3 };
++    uint32_t kind = 0;
++    /// Which ring the message is about: a new one each time the size changes.
++    uint32_t generation = 0;
++    int32_t width = 0;
++    int32_t height = 0;
++    /// Frame: the slot. Failed: the bytes of text that follow the record.
++    uint32_t index = 0;
++    uint32_t reserved = 0;
++    /// Ring: the helper's handles to its three textures.
++    uint64_t handles[3] = {};
++};
++static_assert(sizeof(HelperRecord) == 48, "the pipe carries 48-byte records");
++
++class WgcHelperCapture : public IWindowsCapture
++{
++public:
++    WgcHelperCapture(uint64_t adapterLuid, HWND window);
++    ~WgcHelperCapture() override;
++
++    bool start(std::string& error) override;
++    AcquireStatus acquire(int timeoutMs, CapturedFrame& frame) override;
++    void release() override;
++    void stop() override;
++
++    ID3D11Device* device() const override { return m_Device.Get(); }
++    ID3D11DeviceContext* context() const override { return m_Context.Get(); }
++    int width() const override { return m_Width; }
++    int height() const override { return m_Height; }
++    DXGI_FORMAT format() const override { return DXGI_FORMAT_B8G8R8A8_UNORM; }
++    DesktopRect desktopRect() const override { return m_DesktopRect; }
++    const CursorState& cursor() const override { return m_Cursor; }
++    int cursorHotspotX() const override { return 0; }
++    int cursorHotspotY() const override { return 0; }
++
++private:
++    bool launch(std::string& error);
++    bool openRing(const HelperRecord& ring, std::string& error);
++    void readLoop();
++
++    uint64_t m_AdapterLuid = 0;
++    HWND m_Window = nullptr;
++
++    Microsoft::WRL::ComPtr<ID3D11Device1> m_Device1;
++    Microsoft::WRL::ComPtr<ID3D11Device> m_Device;
++    Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_Context;
++    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_Textures[3];
++    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> m_Mutexes[3];
++    uint32_t m_Generation = 0;
++
++    HANDLE m_Process = nullptr;
++    HANDLE m_Out = nullptr; // read end of the helper's stdout
++    HANDLE m_In = nullptr;  // write end of its stdin: closing it ends the helper
++    std::thread m_Reader;
++
++    std::mutex m_Mutex;
++    std::condition_variable m_Cv;
++    bool m_HaveRing = false;
++    HelperRecord m_Ring;
++    int m_Pending = -1;
++    uint32_t m_PendingGeneration = 0;
++    bool m_Dead = false;
++    std::string m_Failure;
++
++    int m_Width = 0;
++    int m_Height = 0;
++    int m_Held = -1;
++    DesktopRect m_DesktopRect;
++    CursorState m_Cursor;
++};
++
++} // namespace mw::native::capture
 diff --git a/backend/native-host/src/platform/linux/LinuxSession.cpp b/backend/native-host/src/platform/linux/LinuxSession.cpp
 index 65eb067..8251028 100644
 --- a/backend/native-host/src/platform/linux/LinuxSession.cpp
@@ -229,10 +926,18 @@ index 65eb067..8251028 100644
              const int timeoutMs = refineSoon ? refineTimeoutMs : idleTimeoutMs;
  
 diff --git a/backend/native-host/src/platform/windows/WindowsSession.cpp b/backend/native-host/src/platform/windows/WindowsSession.cpp
-index 51698c2..160bb17 100644
+index 51698c2..43f4c02 100644
 --- a/backend/native-host/src/platform/windows/WindowsSession.cpp
 +++ b/backend/native-host/src/platform/windows/WindowsSession.cpp
-@@ -57,6 +57,8 @@
+@@ -19,6 +19,7 @@
+ #include "../../audio/windows/WasapiLoopback.h"
+ #include "../../capture/windows/DxgiDuplication.h"
+ #include "../../capture/windows/WgcCapture.h"
++#include "../../capture/windows/WgcHelperCapture.h"
+ #include "../../convert/windows/ColorConvert.h"
+ #include "../../core/CadenceAlign.h"
+ #include "../../core/CadenceChoice.h"
+@@ -57,6 +58,8 @@
  #include <windows.h>
  // AvSetMmThreadCharacteristicsW: the capture loop runs as an MMCSS "Games" task.
  #include <avrt.h>
@@ -241,7 +946,7 @@ index 51698c2..160bb17 100644
  // DwmGetCompositionTimingInfo, for the click trace (clicktrace=1) only.
  #include <dwmapi.h>
  
-@@ -347,11 +349,13 @@ public:
+@@ -347,11 +350,13 @@ public:
          // "Match my screen": the display in the client's own mode for the
          // session, when its driver lists one — before the capture opens, so
          // the first frame is already the right size. Best effort.
@@ -257,7 +962,7 @@ index 51698c2..160bb17 100644
          if (fellBack)
              log::info("[native] \"Match my screen\" falls back to Auto: fitting " +
                        std::to_string(m_Config.width) + "x" + std::to_string(m_Config.height));
-@@ -441,6 +445,8 @@ public:
+@@ -441,6 +446,8 @@ public:
                        std::to_string(m_Config.width) + "x" + std::to_string(m_Config.height) +
                        " -> " + std::to_string(frame.width) + "x" + std::to_string(frame.height));
          }
@@ -266,7 +971,7 @@ index 51698c2..160bb17 100644
          if (!buildPipeline(frame.width, frame.height, error)) return false;
  
          m_Info = SessionInfo{};
-@@ -509,7 +515,8 @@ public:
+@@ -509,7 +516,8 @@ public:
          // streams but cannot inject is degraded; a session that refuses to
          // start because of input gives the user nothing at all. The log says
          // which one they got.
@@ -276,7 +981,7 @@ index 51698c2..160bb17 100644
          startAudio();
  
          // The first frame must be a keyframe — a client has nothing to decode
-@@ -1325,6 +1332,10 @@ private:
+@@ -1325,6 +1333,10 @@ private:
          // startCapture() takes it from there.
          const bool attached = platform::attachThread();
  
@@ -287,7 +992,7 @@ index 51698c2..160bb17 100644
          // Which output the display is now — before either backend is asked
          // for it by index. See locateOutput().
          if (!locateOutput(error)) return false;
-@@ -1454,6 +1465,37 @@ private:
+@@ -1454,6 +1466,41 @@ private:
          return false;
      }
  
@@ -295,15 +1000,19 @@ index 51698c2..160bb17 100644
 +    /// Windows.Graphics.Capture: m_Capture and m_CaptureApi set.
 +    bool openWgcWindow(std::string& error)
 +    {
++        const HWND window = reinterpret_cast<HWND>(static_cast<uintptr_t>(m_Config.captureWindow));
 +        std::string why;
-+        if (!capture::WgcCapture::available(&why)) {
-+            error = "Windows.Graphics.Capture is unavailable here: " + why;
-+            return false;
++        if (capture::WgcCapture::available(&why)) {
++            auto wgc = std::make_unique<capture::WgcCapture>(m_Target.captureAdapterHandle,
++                                                             m_Target.outputIndex);
++            wgc->setWindow(window);
++            m_Capture = std::move(wgc);
++        } else {
++            // As SYSTEM, Windows.Graphics.Capture says no (0x80070424): a helper
++            // running as the signed-in user captures the window for us.
++            m_Capture = std::make_unique<capture::WgcHelperCapture>(m_Target.captureAdapterHandle,
++                                                                    window);
 +        }
-+        auto wgc = std::make_unique<capture::WgcCapture>(m_Target.captureAdapterHandle,
-+                                                         m_Target.outputIndex);
-+        wgc->setWindow(reinterpret_cast<HWND>(static_cast<uintptr_t>(m_Config.captureWindow)));
-+        m_Capture = std::move(wgc);
 +        if (!m_Capture->start(error)) {
 +            m_Capture.reset();
 +            return false;
@@ -325,7 +1034,7 @@ index 51698c2..160bb17 100644
      /// Windows.Graphics.Capture on the display (the caller has asked
      /// WgcCapture::available first): m_Capture and m_CaptureApi set. False
      /// with start()'s reason.
-@@ -2046,6 +2088,16 @@ private:
+@@ -2046,6 +2093,16 @@ private:
              }
          }
  
@@ -342,7 +1051,7 @@ index 51698c2..160bb17 100644
          // buildPipeline() releases the old converter and encoder before it
          // builds the new ones — see there.
          if (!buildPipeline(frameWidth, frameHeight, error)) {
-@@ -2343,6 +2395,15 @@ private:
+@@ -2343,6 +2400,15 @@ private:
          // stop() promptly, long enough that an idle desktop costs nothing.
          constexpr int kAcquireTimeoutMs = 100;
  
@@ -358,7 +1067,7 @@ index 51698c2..160bb17 100644
          // How long a perfectly still desktop may go without sending anything,
          // when the client has asked for nothing in particular.
          //
-@@ -2815,6 +2876,19 @@ private:
+@@ -2815,6 +2881,19 @@ private:
              emitLater(frameNumber, stamps);
              noteReal();
          };
@@ -378,7 +1087,7 @@ index 51698c2..160bb17 100644
  
          m_LoopStartUs = steadyNowUs();
          m_LoopGateGen = m_DesktopGate ? m_DesktopGate->generation() : 0;
-@@ -2944,8 +3018,15 @@ private:
+@@ -2944,8 +3023,15 @@ private:
              // wait — a client that asked for nothing still sleeps the full
              // 100 ms on an idle desktop.
              const int64_t idleIntervalUs = floorIntervalUs();
@@ -396,7 +1105,7 @@ index 51698c2..160bb17 100644
                                            : kAcquireTimeoutMs;
              // A picture held for the decode credit or the link is looked at
              // every millisecond: it goes the moment the credit is back.
-@@ -3243,12 +3324,15 @@ private:
+@@ -3243,12 +3329,15 @@ private:
              // did not, so it is re-converted from our own copy with the cursor
              // at its new place.
              if (status == capture::AcquireStatus::PointerOnly) {
@@ -418,7 +1127,7 @@ index 51698c2..160bb17 100644
                  m_CursorDirty.store(false);
                  const int64_t submittedUs = steadyNowUs();
                  if (!m_Pipeline->convertHeld(*m_Capture, m_Capture->cursor(), cursorDraw(),
-@@ -4083,6 +4167,7 @@ private:
+@@ -4083,6 +4172,7 @@ private:
      /// Mouse Keys are the fallback, for a host where it could not be made.
      void keepPointerShown()
      {
@@ -479,6 +1188,32 @@ index d7127d5..9a4a2e8 100644
  /// The directory this process writes its crash dumps to, made if missing.
  /// Empty: no place could be had.
  QString crashDir();
+diff --git a/backend/src/main.cpp b/backend/src/main.cpp
+index a246111..8f4dbae 100644
+--- a/backend/src/main.cpp
++++ b/backend/src/main.cpp
+@@ -194,6 +194,9 @@
+ #include "streaming/InputMessageCodec.h"
+ 
+ #include "mw/native/NativeHost.h"
++#ifdef Q_OS_WIN
++#include "mw/native/WindowCaptureHelper.h"
++#endif
+ 
+ #include <openssl/ssl.h>
+ #include <openssl/err.h>
+@@ -2055,6 +2058,11 @@ static int refuseLaunch(QApplication& app, mw::localchannel::Refusal refusal, bo
+ 
+ int main(int argc, char* argv[])
+ {
++#ifdef Q_OS_WIN
++    // Enlace: a window's capture, started by the stream worker as the signed-in
++    // user (mw/native/WindowCaptureHelper.h). Nothing else of this program runs.
++    if (mw::native::isWindowCaptureHelper(argc, argv)) return mw::native::runWindowCaptureHelper(argc, argv);
++#endif
+     // Before anything reads the environment: a mode an installer task runs
+     // elevated carries the user's own HKCU\Environment, and Qt and OpenSSL
+     // would load code from where it points (InheritedEnvironment.h). An
 diff --git a/backend/src/server/AuthManager.h b/backend/src/server/AuthManager.h
 index 2923528..5f6759e 100644
 --- a/backend/src/server/AuthManager.h

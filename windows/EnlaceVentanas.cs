@@ -99,7 +99,7 @@ static class Ventanas {
   const int GWL_STYLE = -16, GWL_EXSTYLE = -20;
   const int WS_POPUP = unchecked((int)0x80000000), WS_CHILD = 0x40000000;
   const int WS_EX_TOOLWINDOW = 0x80, WS_EX_APPWINDOW = 0x40000, WS_EX_NOACTIVATE = 0x08000000;
-  const uint GW_OWNER = 4, GA_ROOTOWNER = 3;
+  const uint GW_OWNER = 4, GA_ROOT = 2, GA_ROOTOWNER = 3;
   const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_ASYNC = 0x4000;
   const int SW_RESTORE = 9, SW_SHOWNOACTIVATE = 4;
   const int DWMWA_EXTENDED_FRAME_BOUNDS = 9, DWMWA_CLOAKED = 14;
@@ -295,6 +295,9 @@ static class Ventanas {
   /// Una ventana de aplicacion, como las que salen en Alt+Tab.
   static bool IsApp(IntPtr h) {
     if (h == GetShellWindow() || !IsWindowVisible(h) || GetWindowTextLength(h) == 0) return false;
+    // Solo ventanas de primer nivel: las hijas (la "Chrome Legacy Window" de
+    // Chrome, controles de otros programas) tambien avisan al mostrarse.
+    if (GetAncestor(h, GA_ROOT) != h || (GetWindowLong(h, GWL_STYLE) & WS_CHILD) != 0) return false;
     int ex = GetWindowLong(h, GWL_EXSTYLE);
     if ((ex & WS_EX_TOOLWINDOW) != 0 && (ex & WS_EX_APPWINDOW) == 0) return false;
     if ((ex & WS_EX_APPWINDOW) == 0 && GetWindow(h, GW_OWNER) != IntPtr.Zero) return false;
@@ -631,7 +634,8 @@ static class Ventanas {
 
   static void Open(long id, int w, int h) {
     var hw = (IntPtr)id;
-    if (!IsWindow(hw)) { var g = Msg("gone"); g["id"] = id; Send(g); return; }
+    // Una que no es de primer nivel (una hija de otro programa) no se mueve nunca.
+    if (!IsWindow(hw) || GetAncestor(hw, GA_ROOT) != hw) { var g = Msg("gone"); g["id"] = id; Send(g); return; }
     Abierta a;
     if (!abiertas.TryGetValue(id, out a)) {
       a = new Abierta { H = hw };
