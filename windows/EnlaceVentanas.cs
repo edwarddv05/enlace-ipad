@@ -303,8 +303,19 @@ static class Ventanas {
     if ((ex & WS_EX_APPWINDOW) == 0 && GetWindow(h, GW_OWNER) != IntPtr.Zero) return false;
     if ((ex & WS_EX_NOACTIVATE) != 0 && (ex & WS_EX_APPWINDOW) == 0) return false;
     if (Cloaked(h)) return false;
-    var c = Class(h);
-    return c != "Progman" && c != "WorkerW" && c != "Shell_TrayWnd" && c != "Shell_SecondaryTrayWnd";
+    return !Shell(h);
+  }
+
+  /// El escritorio y la barra de tareas (y lo que cuelga de ellos): son del
+  /// mismo proceso que el Explorador, pero no son suyos.
+  static bool Shell(IntPtr h) {
+    if (h == GetShellWindow()) return true;
+    foreach (var w in new[] { h, GetAncestor(h, GA_ROOTOWNER) }) {
+      var c = Class(w);
+      if (c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd" || c == "NotifyIconOverflowWindow" ||
+          c.StartsWith("EdgeUiInput")) return true;
+    }
+    return false;
   }
 
   static string Title(IntPtr h) { int n = GetWindowTextLength(h); var s = new StringBuilder(n + 2); GetWindowText(h, s, s.Capacity); return s.ToString(); }
@@ -731,10 +742,15 @@ static class Ventanas {
       if (h == a.H || claimed.Contains(h) || abiertas.ContainsKey((long)h) || !IsWindowVisible(h) || Cloaked(h)) return true;
       uint pid; GetWindowThreadProcessId(h, out pid);
       IntPtr root = GetAncestor(h, GA_ROOTOWNER);
-      bool mine = root == a.H || (pid == a.Pid && !IsApp(h));
+      // Del mismo proceso sin dueño solo cuentan los menus y listas sueltos
+      // (WS_POPUP), nunca el escritorio ni la barra de tareas del Explorador.
+      bool mine = root == a.H || (pid == a.Pid && !IsApp(h) && (GetWindowLong(h, GWL_STYLE) & WS_POPUP) != 0 && !Shell(h));
       if (!mine) return true;
       RECT f = Frame(h);
       if (f.W < 2 || f.H < 2 || !OnRect(f, mi.Monitor)) return true;
+      // Algo del tamaño de toda la pantalla no es un menu de esta ventana,
+      // ni las tiras invisibles que el Explorador deja en los bordes.
+      if (root != a.H && ((f.W >= mi.Monitor.W && f.H >= mi.Monitor.H) || f.W < 8 || f.H < 8)) return true;
       claimed.Add(h);
       list.Add(new[] { f.L - mi.Monitor.L, f.T - mi.Monitor.T, f.W, f.H });
       return true;

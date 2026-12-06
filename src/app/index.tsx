@@ -88,7 +88,11 @@ export default function Home() {
   return (
     <>
       <Ambient />
-      <ScrollView style={{ flex: 1 }} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={s.page}>
+      <ScrollView
+        style={{ flex: 1 }}
+        contentInsetAdjustmentBehavior="automatic"
+        alwaysBounceVertical={false}
+        contentContainerStyle={s.page}>
         <View style={[s.brand, { width: column }]} accessibilityRole="header" accessibilityLabel="Enlace">
           <Logo size={48} />
           <Text style={s.brandName}>Enlace</Text>

@@ -118,7 +118,9 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
   }
 
   override var prefersHomeIndicatorAutoHidden: Bool { true }
-  override var prefersStatusBarHidden: Bool { true }
+  // Una ventana suelta deja la barra de estado: si la oculta, iPadOS la trata
+  // como inmersiva (un juego) y esconde tambien cerrar/minimizar/ampliar.
+  override var prefersStatusBarHidden: Bool { modal }
 
   override func viewDidLoad() {
     super.viewDidLoad()
