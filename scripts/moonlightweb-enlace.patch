@@ -1861,10 +1861,10 @@ index 0000000..bc1ef51
 +#endif // _WIN32
 diff --git a/backend/src/streaming/EnlaceWindowStreams.h b/backend/src/streaming/EnlaceWindowStreams.h
 new file mode 100644
-index 0000000..fa230e3
+index 0000000..30649a4
 --- /dev/null
 +++ b/backend/src/streaming/EnlaceWindowStreams.h
-@@ -0,0 +1,392 @@
+@@ -0,0 +1,397 @@
 +/*
 + * Enlace: one video per window in the "windows" mode.
 + *
@@ -1904,6 +1904,7 @@ index 0000000..fa230e3
 +#include <cstdint>
 +#include <deque>
 +#include <functional>
++#include <iterator>
 +#include <map>
 +#include <memory>
 +#include <mutex>
@@ -2069,6 +2070,10 @@ index 0000000..fa230e3
 +        }
 +        for (uint64_t id : have)
 +            if (!want.count(id)) end(id, true);
++        // A window that could not stream and was closed may come back (the
++        // same handle): it gets another try then.
++        for (auto it = m_Failed.begin(); it != m_Failed.end();)
++            it = want.count(*it) ? std::next(it) : m_Failed.erase(it);
 +        for (const auto& [id, size] : want)
 +            if (!have.count(id) && !m_Failed.count(id)) begin(id, size.first, size.second);
 +        // The display's picture slows down only while every open window has
@@ -2449,7 +2454,7 @@ index 0000000..eab6760
 +
 +#endif
 diff --git a/backend/src/streaming/NativeMediaEngine.cpp b/backend/src/streaming/NativeMediaEngine.cpp
-index 0520ab3..89f5b70 100644
+index 0520ab3..50d8b56 100644
 --- a/backend/src/streaming/NativeMediaEngine.cpp
 +++ b/backend/src/streaming/NativeMediaEngine.cpp
 @@ -343,6 +343,13 @@ void NativeMediaEngine::startCapture(const StartParams& params)
@@ -2477,7 +2482,7 @@ index 0520ab3..89f5b70 100644
  }
  
 +std::unique_ptr<mw::native::Session> NativeMediaEngine::createWindowSession(
-+    uint64_t hwnd, int width, int height, int kbps, mw::native::VideoCallback onVideo,
++    uint64_t hwnd, int width, int height, int kbps, std::function<void(const mw::native::EncodedFrame&)> onVideo,
 +    std::string& error)
 +{
 +    mw::native::SessionConfig config;
@@ -2529,7 +2534,7 @@ index 0520ab3..89f5b70 100644
  {
      // Never on the shared feed: a repair aimed at one guest's loss would be
 diff --git a/backend/src/streaming/NativeMediaEngine.h b/backend/src/streaming/NativeMediaEngine.h
-index 052a560..ac9b66f 100644
+index 052a560..b600aba 100644
 --- a/backend/src/streaming/NativeMediaEngine.h
 +++ b/backend/src/streaming/NativeMediaEngine.h
 @@ -33,6 +33,7 @@
@@ -2552,7 +2557,7 @@ index 052a560..ac9b66f 100644
 +    /// the guests' feed. Safe from any thread.
 +    std::unique_ptr<mw::native::Session> createWindowSession(uint64_t hwnd, int width, int height,
 +                                                             int kbps,
-+                                                             mw::native::VideoCallback onVideo,
++                                                             std::function<void(const mw::native::EncodedFrame&)> onVideo,
 +                                                             std::string& error);
 +
 +    /// Every open window streams on its own: this session's picture slowed to
