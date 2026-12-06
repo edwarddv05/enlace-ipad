@@ -1,19 +1,22 @@
+import { Host } from '@expo/ui';
+import { Picker, Text as SwiftText } from '@expo/ui/swift-ui';
+import { pickerStyle, tag } from '@expo/ui/swift-ui/modifiers';
 import { router, Stack, useLocalSearchParams } from 'expo-router';
 import { SymbolView, type SFSymbol } from 'expo-symbols';
 import { useDeferredValue, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Image, RefreshControl, ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
+import { ActivityIndicator, Alert, Image, Pressable, RefreshControl, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import Animated, { FadeInDown, FadeOutDown } from 'react-native-reanimated';
 
 import type { PcApp, PcWindow } from '../../modules/enlace';
 import { errorText } from '../lib/connect';
-import { appear, enter, haptic, PressableScale, Pulse, reflow, vanish } from '../lib/motion';
+import { Ambient, Glass } from '../lib/glass';
+import { appear, haptic, Pulse, rise } from '../lib/motion';
 import { useStore } from '../lib/store';
-import { accent, color, ease, radius, rounded } from '../lib/theme';
-import { Banner, Choice, HeaderButton } from '../lib/ui';
+import { accent, color, ease, rounded } from '../lib/theme';
 import { connect, disconnect, getWindows, launch, loadApps, open, quit, refreshList, useWindows } from '../lib/windows';
 
 type Tab = 'windows' | 'apps';
-const GAP = 14;
+const GAP = 18;
 
 export default function WindowsScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -27,9 +30,9 @@ export default function WindowsScreen() {
   const { width } = useWindowDimensions();
   const q = useDeferredValue(query.trim().toLowerCase());
 
-  const start = () => {
+  const start = (fresh = false) => {
     if (!pc) return;
-    connect(pc).catch((e) => {
+    connect(pc, fresh).catch((e) => {
       haptic.error();
       setFailure(errorText(e));
     });
@@ -64,8 +67,8 @@ export default function WindowsScreen() {
 
   const ready = w.hub.state === 'ready';
   const openIds = new Set(w.hub.open ?? []);
-  const avail = Math.min(width - 40, 1180);
-  const cols = Math.max(1, Math.floor((avail + GAP) / (tab === 'windows' ? 250 + GAP : 120 + GAP)));
+  const avail = Math.min(width - 48, 1180);
+  const cols = Math.max(1, Math.floor((avail + GAP) / (tab === 'windows' ? 260 + GAP : 128 + GAP)));
   const cell = (avail - GAP * (cols - 1)) / cols;
 
   const windows = w.windows.filter((x) => !q || x.title.toLowerCase().includes(q) || x.app.toLowerCase().includes(q));
@@ -76,33 +79,10 @@ export default function WindowsScreen() {
 
   return (
     <>
-      <Stack.Screen
-        options={{
-          title: 'Ventanas',
-          headerRight: () => (
-            <View style={s.headers}>
-              <HeaderButton
-                icon="arrow.clockwise"
-                label="Actualizar"
-                onPress={() => (tab === 'windows' ? refreshList() : loadApps(true))}
-              />
-              <HeaderButton
-                icon="power"
-                label="Terminar el modo ventanas"
-                onPress={() => {
-                  haptic.warn();
-                  disconnect();
-                  router.back();
-                }}
-              />
-            </View>
-          ),
-        }}
-      />
+      <Ambient />
       <ScrollView
-        style={{ backgroundColor: color.page }}
+        style={{ flex: 1 }}
         contentInsetAdjustmentBehavior="automatic"
-        keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         contentContainerStyle={s.page}
         refreshControl={
@@ -113,72 +93,72 @@ export default function WindowsScreen() {
         }>
         <View style={[s.column, { width: avail }]}>
           <Status pcName={pc.name} state={w.hub.state} message={w.hub.message} />
-          {error ? <Banner
-              text={error}
-              action={{
-                title: 'Reintentar',
-                onPress: () => {
-                  setFailure('');
-                  start();
-                },
-              }}
-            /> : null}
+          {error ? (
+            <Animated.View entering={rise()}>
+              <Glass tint="rgba(255, 59, 48, 0.18)" style={s.error}>
+                <SymbolView name="exclamationmark.triangle.fill" size={20} tintColor={color.red} />
+                <Text selectable style={s.errorText}>
+                  {error}
+                </Text>
+                <Glass interactive style={s.capsule}>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      setFailure('');
+                      start(true);
+                    }}
+                    style={s.capsuleHit}>
+                    <Text style={s.capsuleLabel}>Reintentar</Text>
+                  </Pressable>
+                </Glass>
+              </Glass>
+            </Animated.View>
+          ) : null}
 
-          <View style={s.toolbar}>
-            <View style={{ flexGrow: 1, flexBasis: 280 }}>
-              <Choice<Tab>
-                value={tab}
-                options={[
-                  { label: 'Ventanas abiertas', value: 'windows' },
-                  { label: 'Programas', value: 'apps' },
-                ]}
-                onChange={setTab}
-              />
-            </View>
-            <View style={s.search}>
-              <SymbolView name="magnifyingglass" size={16} tintColor={color.second} />
-              <TextInput
-                value={query}
-                onChangeText={setQuery}
-                placeholder={tab === 'windows' ? 'Buscar ventanas' : 'Buscar programas'}
-                placeholderTextColor={color.third}
-                accessibilityLabel="Buscar"
-                autoCorrect={false}
-                clearButtonMode="while-editing"
-                returnKeyType="search"
-                style={s.searchInput}
-              />
-            </View>
-          </View>
+          <Host matchContents style={{ alignSelf: 'center', minWidth: 320 }}>
+            <Picker<Tab>
+              selection={tab}
+              onSelectionChange={(t) => {
+                haptic.select();
+                setTab(t);
+              }}
+              modifiers={[pickerStyle('segmented')]}>
+              <SwiftText modifiers={[tag('windows')]}>Ventanas abiertas</SwiftText>
+              <SwiftText modifiers={[tag('apps')]}>Programas</SwiftText>
+            </Picker>
+          </Host>
 
           {tab === 'windows' ? (
             !w.listed ? (
               ready || w.hub.state === 'connecting' ? <Loading text="Buscando las ventanas del PC…" /> : null
             ) : windows.length === 0 ? (
-              <Empty icon={q ? 'magnifyingglass' : 'macwindow'} title={q ? 'Nada coincide' : 'No hay ventanas abiertas'} text={q ? 'Prueba con otro nombre.' : 'Abre un programa desde “Programas”.'} />
+              <Empty
+                icon={q ? 'magnifyingglass' : 'macwindow'}
+                title={q ? 'Nada coincide' : 'No hay ventanas abiertas'}
+                text={q ? 'Prueba con otro nombre.' : 'Abre un programa desde “Programas”.'}
+              />
             ) : (
               <View style={s.grid}>
                 {windows.map((x, i) => (
-                  <WindowCard
-                    key={x.id}
-                    win={x}
-                    index={i}
-                    width={cell}
-                    thumb={w.thumbs[x.id]}
-                    onIpad={openIds.has(x.id)}
-                    disabled={!ready}
-                    onPress={() => {
-                      haptic.tap();
-                      open(x).catch((e) => say(errorText(e)));
-                    }}
-                    onLongPress={() => {
-                      haptic.warn();
-                      Alert.alert(x.title, 'Se cerrará en el PC. Si tiene cambios sin guardar, el programa preguntará allí.', [
-                        { text: 'Cancelar', style: 'cancel' },
-                        { text: 'Cerrar en el PC', style: 'destructive', onPress: () => quit(x.id) },
-                      ]);
-                    }}
-                  />
+                  <Animated.View key={x.id} entering={rise(i)} style={{ width: cell }}>
+                    <WindowCard
+                      win={x}
+                      thumb={w.thumbs[x.id]}
+                      onIpad={openIds.has(x.id)}
+                      disabled={!ready}
+                      onPress={() => {
+                        haptic.tap();
+                        open(x).catch((e) => say(errorText(e)));
+                      }}
+                      onLongPress={() => {
+                        haptic.warn();
+                        Alert.alert(x.title, 'Se cerrará en el PC. Si tiene cambios sin guardar, el programa preguntará allí.', [
+                          { text: 'Cancelar', style: 'cancel' },
+                          { text: 'Cerrar en el PC', style: 'destructive', onPress: () => quit(x.id) },
+                        ]);
+                      }}
+                    />
+                  </Animated.View>
                 ))}
               </View>
             )
@@ -189,32 +169,49 @@ export default function WindowsScreen() {
           ) : (
             <View style={s.grid}>
               {apps.map((a, i) => (
-                <AppTile
-                  key={a.path}
-                  app={a}
-                  index={i}
-                  width={cell}
-                  disabled={!ready}
-                  onPress={() => {
-                    haptic.tap();
-                    launch(a).catch(() => {});
-                    say(`Abriendo ${a.name}… su ventana aparecerá sola.`);
-                  }}
-                />
+                <Animated.View key={a.path} entering={rise(i)} style={{ width: cell }}>
+                  <AppTile
+                    app={a}
+                    disabled={!ready}
+                    onPress={() => {
+                      haptic.tap();
+                      launch(a).catch(() => {});
+                      say(`Abriendo ${a.name}… su ventana aparecerá sola.`);
+                    }}
+                  />
+                </Animated.View>
               ))}
             </View>
           )}
         </View>
       </ScrollView>
+
+      <Stack.Title>{pc.name}</Stack.Title>
+      <Stack.SearchBar
+        placeholder={tab === 'windows' ? 'Buscar ventanas' : 'Buscar programas'}
+        onChangeText={(e) => setQuery(e.nativeEvent.text)}
+        onCancelButtonPress={() => setQuery('')}
+      />
+      <Stack.Toolbar placement="right">
+        <Stack.Toolbar.Button icon="arrow.clockwise" accessibilityLabel="Actualizar" onPress={() => (tab === 'windows' ? refreshList() : loadApps(true))} />
+        <Stack.Toolbar.Button
+          icon="power"
+          accessibilityLabel="Terminar el modo ventanas"
+          tintColor={color.red}
+          onPress={() => {
+            haptic.warn();
+            disconnect();
+            router.back();
+          }}
+        />
+      </Stack.Toolbar>
+
       {toast ? (
-        <Animated.View
-          key={toast}
-          entering={FadeInDown.duration(260).easing(ease.out)}
-          exiting={FadeOutDown.duration(180)}
-          pointerEvents="none"
-          style={s.toast}>
-          <SymbolView name="sparkles" size={16} tintColor="white" />
-          <Text style={s.toastText}>{toast}</Text>
+        <Animated.View key={toast} entering={FadeInDown.duration(260).easing(ease.out)} exiting={FadeOutDown.duration(180)} pointerEvents="none" style={s.toastWrap}>
+          <View style={s.toast}>
+            <SymbolView name="sparkles" size={16} tintColor="white" />
+            <Text style={s.toastText}>{toast}</Text>
+          </View>
         </Animated.View>
       ) : null}
     </>
@@ -222,40 +219,31 @@ export default function WindowsScreen() {
 }
 
 function Status({ pcName, state, message }: { pcName: string; state: string; message: string }) {
-  const tone = accent.windows;
-  if (state === 'ready') {
-    return (
-      <Animated.View entering={appear} layout={reflow} style={s.status}>
-        <View style={[s.dot, { backgroundColor: color.green }]} />
-        <Text style={s.statusText}>
-          Conectado a <Text style={{ fontWeight: '600' }}>{pcName}</Text>. Toca una ventana para abrirla en el iPad; mantén pulsada para cerrarla en el PC.
-        </Text>
-      </Animated.View>
-    );
-  }
-  if (state !== 'connecting' && state !== 'paused') return null;
+  if (state !== 'ready' && state !== 'connecting' && state !== 'paused') return null;
+  const ok = state === 'ready';
   return (
-    <Animated.View entering={appear} exiting={vanish} layout={reflow} style={[s.status, { backgroundColor: tone.bg }]}>
-      <Pulse color={tone.fg} size={10} active={state === 'connecting'} />
-      <Text style={s.statusText}>{message || (state === 'paused' ? 'En pausa' : 'Conectando…')}</Text>
+    <Animated.View entering={rise()}>
+      <Glass tint={ok ? undefined : accent.windows.bg} style={s.status}>
+        {ok ? <View style={[s.dot, { backgroundColor: color.green }]} /> : <Pulse color={accent.windows.fg} size={10} active={state === 'connecting'} />}
+        <Text style={s.statusText}>
+          {ok ? (
+            <>
+              Conectado a <Text style={{ fontWeight: '600' }}>{pcName}</Text>. Toca una ventana para abrirla en el iPad; mantén pulsada para cerrarla en el PC.
+            </>
+          ) : (
+            message || (state === 'paused' ? 'En pausa' : 'Conectando…')
+          )}
+        </Text>
+      </Glass>
     </Animated.View>
   );
 }
 
-function WindowCard(props: {
-  win: PcWindow;
-  index: number;
-  width: number;
-  thumb?: string;
-  onIpad: boolean;
-  disabled: boolean;
-  onPress: () => void;
-  onLongPress: () => void;
-}) {
+function WindowCard(props: { win: PcWindow; thumb?: string; onIpad: boolean; disabled: boolean; onPress: () => void; onLongPress: () => void }) {
   const { win } = props;
   return (
-    <Animated.View entering={enter(props.index)} layout={reflow} style={{ width: props.width }}>
-      <PressableScale
+    <Glass interactive tint={props.onIpad ? accent.windows.bg : undefined} style={s.winCard}>
+      <Pressable
         accessibilityRole="button"
         accessibilityLabel={`${win.title}, ${win.app}${props.onIpad ? ', abierta en el iPad' : ''}`}
         accessibilityHint="Abre la ventana en el iPad"
@@ -263,11 +251,11 @@ function WindowCard(props: {
         onPress={props.onPress}
         onLongPress={props.onLongPress}
         delayLongPress={400}
-        style={[s.winCard, props.onIpad && s.winCardOn]}>
+        style={[s.winHit, props.disabled && { opacity: 0.5 }]}>
         <View style={s.thumb}>
           {props.thumb ? (
             <Animated.View entering={appear} style={StyleSheet.absoluteFill}>
-              <Image source={{ uri: `data:image/jpeg;base64,${props.thumb}` }} style={s.thumbImage} resizeMode="cover" />
+              <Image source={{ uri: `data:image/jpeg;base64,${props.thumb}` }} style={s.fill} resizeMode="cover" />
             </Animated.View>
           ) : win.icon ? (
             <Image source={{ uri: `data:image/png;base64,${win.icon}` }} style={s.bigIcon} />
@@ -276,7 +264,7 @@ function WindowCard(props: {
           )}
           {props.onIpad || win.minimized ? (
             <View style={s.flag}>
-              <SymbolView name={props.onIpad ? 'checkmark.circle.fill' : 'minus.circle.fill'} size={13} tintColor="white" />
+              <SymbolView name={props.onIpad ? 'ipad.landscape' : 'minus.circle.fill'} size={13} tintColor="white" />
               <Text style={s.flagText}>{props.onIpad ? 'En el iPad' : 'Minimizada'}</Text>
             </View>
           ) : null}
@@ -284,42 +272,38 @@ function WindowCard(props: {
         <View style={s.winFoot}>
           {win.icon ? <Image source={{ uri: `data:image/png;base64,${win.icon}` }} style={s.smallIcon} /> : null}
           <View style={{ flex: 1 }}>
-            <Text style={s.winApp} numberOfLines={1}>
-              {win.app}
-            </Text>
             <Text style={s.winTitle} numberOfLines={1}>
               {win.title}
             </Text>
+            <Text style={s.winApp} numberOfLines={1}>
+              {win.app}
+            </Text>
           </View>
         </View>
-      </PressableScale>
-    </Animated.View>
+      </Pressable>
+    </Glass>
   );
 }
 
-function AppTile({ app, index, width, disabled, onPress }: { app: PcApp; index: number; width: number; disabled: boolean; onPress: () => void }) {
+function AppTile({ app, disabled, onPress }: { app: PcApp; disabled: boolean; onPress: () => void }) {
   return (
-    <Animated.View entering={enter(index)} style={{ width }}>
-      <PressableScale accessibilityRole="button" accessibilityLabel={`Abrir ${app.name}`} disabled={disabled} onPress={onPress} scale={0.92} style={s.appTile}>
-        <View style={s.appIconBox}>
-          {app.icon ? (
-            <Image source={{ uri: `data:image/png;base64,${app.icon}` }} style={s.appIcon} />
-          ) : (
-            <SymbolView name="app.dashed" size={34} tintColor={color.third} />
-          )}
+    <Pressable accessibilityRole="button" accessibilityLabel={`Abrir ${app.name}`} disabled={disabled} onPress={onPress} style={[s.appTile, disabled && { opacity: 0.5 }]}>
+      <Glass interactive style={s.appIconBox}>
+        <View pointerEvents="none" style={s.center}>
+          {app.icon ? <Image source={{ uri: `data:image/png;base64,${app.icon}` }} style={s.appIcon} /> : <SymbolView name="app.dashed" size={34} tintColor={color.third} />}
         </View>
-        <Text style={s.appName} numberOfLines={2}>
-          {app.name}
-        </Text>
-      </PressableScale>
-    </Animated.View>
+      </Glass>
+      <Text style={s.appName} numberOfLines={2}>
+        {app.name}
+      </Text>
+    </Pressable>
   );
 }
 
 function Loading({ text }: { text: string }) {
   return (
     <Animated.View entering={appear} style={s.empty}>
-      <ActivityIndicator />
+      <ActivityIndicator size="large" />
       <Text style={s.emptyText}>{text}</Text>
     </Animated.View>
   );
@@ -328,7 +312,7 @@ function Loading({ text }: { text: string }) {
 function Empty({ icon, title, text }: { icon: SFSymbol; title: string; text: string }) {
   return (
     <Animated.View entering={appear} style={s.empty}>
-      <SymbolView name={icon} size={40} tintColor={color.third} />
+      <SymbolView name={icon} size={44} tintColor={color.third} />
       <Text style={s.emptyTitle}>{title}</Text>
       <Text style={s.emptyText}>{text}</Text>
     </Animated.View>
@@ -336,91 +320,63 @@ function Empty({ icon, title, text }: { icon: SFSymbol; title: string; text: str
 }
 
 const s = StyleSheet.create({
-  page: { paddingVertical: 20, paddingBottom: 60, alignItems: 'center' },
-  column: { gap: 18 },
-  headers: { flexDirection: 'row', gap: 10 },
-  status: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderRadius: 16,
-    borderCurve: 'continuous',
-    backgroundColor: color.card,
-  },
+  page: { paddingTop: 8, paddingBottom: 80, alignItems: 'center' },
+  column: { gap: 20 },
+  status: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 18, paddingVertical: 14, borderRadius: 24 },
   dot: { width: 10, height: 10, borderRadius: 5 },
   statusText: { flex: 1, color: color.label, fontSize: 15, lineHeight: 20 },
-  toolbar: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 12 },
-  search: {
-    flexGrow: 1,
-    flexBasis: 240,
-    minHeight: 42,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 12,
-    borderRadius: radius.control,
-    borderCurve: 'continuous',
-    backgroundColor: color.fill,
-  },
-  searchInput: { flex: 1, color: color.label, fontSize: 17, paddingVertical: 10 },
+  error: { flexDirection: 'row', alignItems: 'center', gap: 12, padding: 12, paddingLeft: 18, borderRadius: 24 },
+  errorText: { flex: 1, color: color.label, fontSize: 15, lineHeight: 20 },
+  capsule: { borderRadius: 22 },
+  capsuleHit: { minHeight: 44, paddingHorizontal: 18, alignItems: 'center', justifyContent: 'center' },
+  capsuleLabel: { color: color.label, fontSize: 16, fontWeight: '600' },
   grid: { flexDirection: 'row', flexWrap: 'wrap', gap: GAP },
-  winCard: {
-    borderRadius: radius.tile,
+  winCard: { borderRadius: 28 },
+  winHit: { padding: 8, gap: 2 },
+  thumb: {
+    aspectRatio: 16 / 10,
+    borderRadius: 20,
     borderCurve: 'continuous',
-    backgroundColor: color.card,
     overflow: 'hidden',
-    borderWidth: 2,
-    borderColor: 'transparent',
+    backgroundColor: color.fill,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  winCardOn: { borderColor: accent.windows.fg },
-  thumb: { aspectRatio: 16 / 10, backgroundColor: color.well, alignItems: 'center', justifyContent: 'center', overflow: 'hidden' },
-  thumbImage: { width: '100%', height: '100%' },
+  fill: { width: '100%', height: '100%' },
   bigIcon: { width: 56, height: 56 },
   flag: {
     position: 'absolute',
-    top: 10,
-    right: 10,
+    top: 8,
+    right: 8,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: radius.pill,
-    backgroundColor: 'rgba(0, 0, 0, 0.6)',
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 999,
+    backgroundColor: 'rgba(0, 0, 0, 0.55)',
   },
   flagText: { color: 'white', fontSize: 12, fontWeight: '600' },
-  winFoot: { flexDirection: 'row', alignItems: 'center', gap: 10, padding: 12 },
-  smallIcon: { width: 26, height: 26 },
-  winApp: { color: color.second, fontSize: 12, fontWeight: '600', textTransform: 'uppercase', letterSpacing: 0.3 },
+  winFoot: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 8, paddingVertical: 10 },
+  smallIcon: { width: 28, height: 28 },
   winTitle: { color: color.label, fontSize: 15, fontWeight: '600' },
-  appTile: { alignItems: 'center', gap: 8, paddingVertical: 10 },
-  appIconBox: {
-    width: 72,
-    height: 72,
-    borderRadius: 20,
-    borderCurve: 'continuous',
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: color.card,
-    boxShadow: '0 2px 8px rgba(0, 0, 0, 0.08)',
-  },
-  appIcon: { width: 48, height: 48 },
-  appName: { color: color.label, fontSize: 13, textAlign: 'center', lineHeight: 17 },
-  empty: { minHeight: 280, alignItems: 'center', justifyContent: 'center', gap: 10 },
-  emptyTitle: { color: color.label, fontSize: 20, fontWeight: '700', fontFamily: rounded },
+  winApp: { color: color.second, fontSize: 13 },
+  appTile: { alignItems: 'center', gap: 10, paddingVertical: 8 },
+  appIconBox: { width: 84, height: 84, borderRadius: 24 },
+  center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  appIcon: { width: 52, height: 52 },
+  appName: { color: color.label, fontSize: 13, fontWeight: '500', textAlign: 'center', lineHeight: 17 },
+  empty: { minHeight: 300, alignItems: 'center', justifyContent: 'center', gap: 12 },
+  emptyTitle: { color: color.label, fontSize: 22, fontWeight: '700', fontFamily: rounded },
   emptyText: { color: color.second, fontSize: 15, textAlign: 'center', maxWidth: 360 },
+  toastWrap: { position: 'absolute', bottom: 40, left: 0, right: 0, alignItems: 'center' },
   toast: {
-    position: 'absolute',
-    bottom: 40,
-    alignSelf: 'center',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
     paddingHorizontal: 18,
     paddingVertical: 12,
-    borderRadius: radius.pill,
+    borderRadius: 999,
     backgroundColor: 'rgba(28, 28, 30, 0.92)',
     boxShadow: '0 8px 24px rgba(0, 0, 0, 0.25)',
   },

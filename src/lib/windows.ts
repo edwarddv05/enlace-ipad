@@ -71,16 +71,44 @@ Enlace.addListener('onWindowsApps', (e) => {
 
 const appsKey = (pcId: string) => `enlace.apps.${pcId}`;
 
-/** La app del PC que muestra la pantalla virtual (la que usa el lienzo). */
-export const canvasApp = (pc: Pc): App | undefined =>
-  pc.apps.find((a) => /virtual display/i.test(a.name)) ?? pc.apps.find((a) => a.name.toLowerCase() === 'desktop');
+const pick = (apps: App[]) => apps.find((a) => /virtual display/i.test(a.name)) ?? apps.find((a) => a.name.toLowerCase() === 'desktop');
+const nativeKey = (pcId: string) => `enlace.native.${pcId}`;
+const nativeApps = new Map<string, App>();
 
-/** Solo MoonlightWeb tiene el canal de ventanas. */
-export const supportsWindows = (pc: Pc) => (pc.transmission ?? 'auto') !== 'apollo' && canvasApp(pc) !== undefined;
+/**
+ * La pantalla virtual del host nativo de MoonlightWeb (el lienzo), aunque el
+ * PC use Apollo para el escritorio. Se pregunta una vez y queda guardada.
+ */
+async function canvasApp(pc: Pc, fresh = false): Promise<App> {
+  if (!fresh) {
+    const mem = nativeApps.get(pc.id);
+    if (mem) return mem;
+    const disk = await AsyncStorage.getItem(nativeKey(pc.id)).catch(() => null);
+    if (disk) {
+      const a = JSON.parse(disk) as App;
+      nativeApps.set(pc.id, a);
+      return a;
+    }
+    if (pc.transmission === 'moonlightweb') {
+      const a = pick(pc.apps);
+      if (a) return a;
+    }
+  }
+  const a = pick(await Enlace.apps(pc.url, 'moonlightweb'));
+  if (!a) throw new Error('MoonlightWeb no ofrece su pantalla virtual en este PC.');
+  nativeApps.set(pc.id, a);
+  AsyncStorage.setItem(nativeKey(pc.id), JSON.stringify(a)).catch(() => {});
+  return a;
+}
 
-export async function connect(pc: Pc) {
-  const app = canvasApp(pc);
-  if (!app) throw new Error('Este PC no tiene la pantalla virtual de MoonlightWeb.');
+/** Tras un error, la siguiente conexion vuelve a preguntar por la pantalla virtual. */
+export function forgetCanvas(pcId: string) {
+  nativeApps.delete(pcId);
+  AsyncStorage.removeItem(nativeKey(pcId)).catch(() => {});
+}
+
+export async function connect(pc: Pc, fresh = false) {
+  const app = await canvasApp(pc, fresh);
   if (w.pcId !== pc.id) {
     set({ pcId: pc.id, windows: [], thumbs: {}, listed: false, apps: null });
     AsyncStorage.getItem(appsKey(pc.id))

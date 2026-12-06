@@ -29,8 +29,6 @@ export const accent = {
 } as const;
 export type Accent = keyof typeof accent;
 
-export const radius = { card: 26, tile: 20, control: 14, pill: 999 };
-
 /** Titulos con la variante redondeada de SF, como en las apps de Apple. */
 export const rounded = 'ui-rounded';
 

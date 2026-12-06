@@ -10,7 +10,9 @@ import Animated, {
   useAnimatedStyle,
   useReducedMotion,
   useSharedValue,
+  withDelay,
   withRepeat,
+  withSpring,
   withTiming,
 } from 'react-native-reanimated';
 
@@ -27,6 +29,19 @@ export const haptic = {
 
 /** Entradas: cortas, con ease-out y apenas desplazadas. */
 export const enter = (i = 0) => FadeInDown.duration(340).delay(Math.min(i, 8) * 45).easing(ease.out);
+/**
+ * Entrada para superficies de cristal: solo sube y crece (el cristal no admite
+ * opacidad animada). Escalonada por posicion.
+ */
+export const rise = (i = 0) => () => {
+  'worklet';
+  const d = Math.min(i, 8) * 50;
+  const spring = { duration: 520, dampingRatio: 0.82 };
+  return {
+    initialValues: { transform: [{ translateY: 28 }, { scale: 0.96 }] },
+    animations: { transform: [{ translateY: withDelay(d, withSpring(0, spring)) }, { scale: withDelay(d, withSpring(1, spring)) }] },
+  };
+};
 export const appear = FadeIn.duration(220).easing(ease.out);
 export const vanish = FadeOut.duration(160).easing(ease.out);
 export const reflow = LinearTransition.duration(260).easing(ease.out);

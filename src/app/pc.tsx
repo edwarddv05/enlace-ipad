@@ -1,26 +1,31 @@
+import { Host } from '@expo/ui';
+import { Button, Form, Label, Picker, ProgressView, Section, Text, TextField, useNativeState } from '@expo/ui/swift-ui';
+import {
+  autocorrectionDisabled,
+  foregroundStyle,
+  keyboardType,
+  onSubmit,
+  pickerStyle,
+  scrollContentBackground,
+  submitLabel,
+  tag,
+  textContentType,
+  textInputAutocapitalization,
+} from '@expo/ui/swift-ui/modifiers';
 import { router, Stack, useLocalSearchParams } from 'expo-router';
-import { SymbolView } from 'expo-symbols';
 import { useState } from 'react';
-import { Alert, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
-import Animated from 'react-native-reanimated';
+import { Alert, Platform } from 'react-native';
 
 import Enlace, { type Transmission } from '../../modules/enlace';
 import { errorText, withCertificate } from '../lib/connect';
-import { enter, haptic } from '../lib/motion';
+import { haptic } from '../lib/motion';
 import { get, removePc, savePc } from '../lib/store';
-import { color, rounded } from '../lib/theme';
-import { Banner, Button, Choice, closeButton, Field, Row, Section } from '../lib/ui';
+import { forgetCanvas } from '../lib/windows';
 
 const clean = (u: string) => {
   const t = u.trim().replace(/\/+$/, '');
   return t && !t.includes('://') ? 'https://' + t : t;
 };
-
-const transmissions: { label: string; value: Transmission }[] = [
-  { label: 'Automática', value: 'auto' },
-  { label: 'Apollo', value: 'apollo' },
-  { label: 'MoonlightWeb', value: 'moonlightweb' },
-];
 
 /**
  * Emparejar o editar un PC. Todo es un borrador local: al PC solo se le
@@ -32,6 +37,9 @@ export default function PcForm() {
   const [name, setName] = useState(pc?.name ?? '');
   const [url, setUrl] = useState(pc?.url ?? '');
   const [pin, setPin] = useState('');
+  const urlText = useNativeState(pc?.url ?? '');
+  const pinText = useNativeState('');
+  const nameText = useNativeState(pc?.name ?? '');
   const [transmission, setTransmission] = useState<Transmission>(pc?.transmission ?? 'auto');
   const [busy, setBusy] = useState<'' | 'save' | 'apps'>('');
   const [error, setError] = useState('');
@@ -66,7 +74,9 @@ export default function PcForm() {
         hostId = await withCertificate(address, () => Enlace.pair(address, pin.trim(), device));
       }
       const apps = await Enlace.apps(address, transmission);
-      savePc({ id: pc?.id ?? String(Date.now()), name: title, url: address, hostId, apps, transmission });
+      const id = pc?.id ?? String(Date.now());
+      if (moved) forgetCanvas(id);
+      savePc({ id, name: title, url: address, hostId, apps, transmission });
       haptic.success();
       router.back();
     } catch (e) {
@@ -82,6 +92,7 @@ export default function PcForm() {
     setError('');
     try {
       savePc({ ...pc, apps: await Enlace.apps(pc.url, pc.transmission ?? 'auto') });
+      forgetCanvas(pc.id);
       haptic.success();
       router.back();
     } catch (e) {
@@ -102,6 +113,7 @@ export default function PcForm() {
           if (!pc) return;
           const shared = get().pcs.some((p) => p.id !== pc.id && p.hostId === pc.hostId);
           await Enlace.forget(pc.url, shared ? '' : pc.hostId).catch(() => {});
+          forgetCanvas(pc.id);
           removePc(pc.id);
           router.back();
         },
@@ -111,84 +123,86 @@ export default function PcForm() {
 
   return (
     <>
-      <Stack.Screen options={{ title: pc ? pc.name : 'Añadir PC', headerLeft: closeButton }} />
-      <ScrollView
-        style={{ backgroundColor: color.page }}
-        contentInsetAdjustmentBehavior="automatic"
-        keyboardShouldPersistTaps="handled"
-        contentContainerStyle={s.page}>
-        {!pc ? (
-          <Animated.View entering={enter()} style={s.intro}>
-            <View style={s.introIcon}>
-              <SymbolView name="link" size={30} weight="semibold" tintColor="white" />
-            </View>
-            <Text style={s.introTitle}>Empareja tu PC</Text>
-            <Text style={s.introText}>Abre MoonlightWeb en el PC: ahí verás la dirección y un PIN de un solo uso.</Text>
-          </Animated.View>
-        ) : null}
-
-        <Section footer={moved && pc ? 'Al cambiar la dirección hace falta el PIN otra vez.' : undefined}>
-          <Field
-            label="Dirección"
-            icon="globe"
-            value={url}
-            onChangeText={setUrl}
-            placeholder="enlace.midominio.com"
-            keyboardType="url"
-            textContentType="URL"
-            autoFocus={!pc}
-          />
-          <Field
-            label="PIN"
-            icon="number"
-            value={pin}
-            onChangeText={setPin}
-            placeholder={needsPin ? 'El que muestra el PC' : 'Sin cambios'}
-            keyboardType="number-pad"
-            autoFocus={params.pin === '1'}
-            onSubmitEditing={save}
-          />
-          <Field label="Nombre" icon="character.cursor.ibeam" value={name} onChangeText={setName} placeholder="Mi PC" autoCapitalize="words" onSubmitEditing={save} />
-        </Section>
-
-        <Section
-          title="Transmisión"
-          footer="Automática prueba MoonlightWeb y luego Apollo. El modo ventanas necesita MoonlightWeb. Se aplica al guardar.">
-          <Choice value={transmission} options={transmissions} disabled={!!busy} onChange={setTransmission} />
-        </Section>
-
-        {error ? <Banner text={error} /> : null}
-
-        <View style={s.actions}>
-          <Button title={busy === 'save' ? 'Conectando…' : pc ? 'Guardar' : 'Emparejar'} busy={busy === 'save'} disabled={!!busy || !valid || !changed} onPress={save} />
-        </View>
-
-        {pc ? (
-          <Section>
-            <Row title="Actualizar aplicaciones" icon="arrow.clockwise" busy={busy === 'apps'} disabled={!!busy || moved} onPress={refresh} />
-            <Row title="Olvidar este PC" icon="trash" destructive disabled={!!busy} onPress={forget} />
+      <Stack.Title>{pc ? pc.name : 'Añadir PC'}</Stack.Title>
+      <Stack.Toolbar placement="left">
+        <Stack.Toolbar.Button icon="xmark" accessibilityLabel="Cancelar" onPress={() => router.back()} />
+      </Stack.Toolbar>
+      <Stack.Toolbar placement="right">
+        <Stack.Toolbar.Button variant="done" disabled={!!busy || !valid || !changed} onPress={save}>
+          {busy === 'save' ? 'Conectando…' : pc ? 'Guardar' : 'Emparejar'}
+        </Stack.Toolbar.Button>
+      </Stack.Toolbar>
+      <Host style={{ flex: 1 }}>
+        <Form modifiers={[scrollContentBackground('hidden')]}>
+          <Section
+            title={pc ? 'PC' : 'Empareja tu PC'}
+            footer={
+              <Text>
+                {moved && pc
+                  ? 'Al cambiar la dirección hace falta el PIN otra vez.'
+                  : 'Abre MoonlightWeb en el PC: ahí están la dirección y un PIN de un solo uso.'}
+              </Text>
+            }>
+            <TextField
+              text={urlText}
+              placeholder="Dirección, p. ej. enlace.midominio.com"
+              autoFocus={!pc}
+              onTextChange={setUrl}
+              modifiers={[keyboardType('url'), textContentType('URL'), textInputAutocapitalization('never'), autocorrectionDisabled(), submitLabel('next')]}
+            />
+            <TextField
+              text={pinText}
+              placeholder={needsPin ? 'PIN que muestra el PC' : 'PIN (sin cambios)'}
+              autoFocus={params.pin === '1'}
+              onTextChange={setPin}
+              modifiers={[keyboardType('numeric'), textContentType('oneTimeCode'), submitLabel('go'), onSubmit(save)]}
+            />
+            <TextField
+              text={nameText}
+              placeholder="Nombre (Mi PC)"
+              onTextChange={setName}
+              modifiers={[textInputAutocapitalization('words'), submitLabel('done'), onSubmit(save)]}
+            />
           </Section>
-        ) : null}
-      </ScrollView>
+
+          <Section
+            title="Transmisión"
+            footer={<Text>Automática usa MoonlightWeb y, si no está, Apollo. El modo ventanas siempre usa MoonlightWeb. Se aplica al guardar.</Text>}>
+            <Picker<Transmission>
+              label="Transmisión"
+              selection={transmission}
+              onSelectionChange={(t) => {
+                haptic.select();
+                setTransmission(t);
+              }}
+              modifiers={[pickerStyle('segmented')]}>
+              <Text modifiers={[tag('auto')]}>Automática</Text>
+              <Text modifiers={[tag('apollo')]}>Apollo</Text>
+              <Text modifiers={[tag('moonlightweb')]}>MoonlightWeb</Text>
+            </Picker>
+          </Section>
+
+          {busy === 'save' ? (
+            <Section>
+              <Label title="Conectando con el PC…" systemImage="antenna.radiowaves.left.and.right" />
+              <ProgressView />
+            </Section>
+          ) : null}
+
+          {error ? (
+            <Section>
+              <Label title={error} systemImage="exclamationmark.triangle.fill" modifiers={[foregroundStyle('red')]} />
+            </Section>
+          ) : null}
+
+          {pc ? (
+            <Section>
+              <Button label={busy === 'apps' ? 'Actualizando…' : 'Actualizar aplicaciones'} systemImage="arrow.clockwise" onPress={refresh} />
+              <Button label="Olvidar este PC" systemImage="trash" role="destructive" onPress={forget} />
+            </Section>
+          ) : null}
+        </Form>
+      </Host>
     </>
   );
 }
-
-const s = StyleSheet.create({
-  page: { padding: 20, paddingBottom: 40, gap: 24 },
-  intro: { alignItems: 'center', gap: 8, paddingVertical: 8 },
-  introIcon: {
-    width: 64,
-    height: 64,
-    borderRadius: 20,
-    borderCurve: 'continuous',
-    backgroundColor: color.tint,
-    alignItems: 'center',
-    justifyContent: 'center',
-    boxShadow: '0 8px 20px rgba(10, 132, 255, 0.3)',
-    marginBottom: 6,
-  },
-  introTitle: { color: color.label, fontSize: 24, fontWeight: '800', fontFamily: rounded },
-  introText: { color: color.second, fontSize: 15, lineHeight: 21, textAlign: 'center', maxWidth: 420 },
-  actions: { width: '100%', maxWidth: 680, alignSelf: 'center' },
-});
