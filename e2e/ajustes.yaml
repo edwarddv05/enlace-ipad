@@ -4,6 +4,16 @@ appId: com.edwarddv05.enlace
     stopApp: true
 - tapOn: "Ajustes"
 - takeScreenshot: 8-ajustes
+- tapOn: "Oscuro"
+- waitForAnimationToEnd:
+    timeout: 3000
+- takeScreenshot: 8b-oscuro
+- tapOn: "Cerrar"
+- waitForAnimationToEnd:
+    timeout: 3000
+- takeScreenshot: 8c-inicio-oscuro
+- tapOn: "Ajustes"
+- tapOn: "Sistema"
 - tapOn: "Medir 4:4:4 ahora"
 - waitForAnimationToEnd:
     timeout: 5000

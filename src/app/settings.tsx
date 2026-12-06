@@ -9,7 +9,14 @@ import { haptic } from '../lib/motion';
 import { setSettings, type Settings, update, useStore } from '../lib/store';
 
 /** Una opcion de menu nativo con su etiqueta. */
-function Choose<T extends string | number>(props: { label: string; icon?: Parameters<typeof Picker>[0]['systemImage']; value: T; options: [T, string][]; onChange: (v: T) => void }) {
+function Choose<T extends string | number>(props: {
+  label: string;
+  icon?: Parameters<typeof Picker>[0]['systemImage'];
+  value: T;
+  options: [T, string][];
+  onChange: (v: T) => void;
+  segmented?: boolean;
+}) {
   return (
     <Picker<T>
       label={props.label}
@@ -19,7 +26,7 @@ function Choose<T extends string | number>(props: { label: string; icon?: Parame
         haptic.select();
         props.onChange(v);
       }}
-      modifiers={[pickerStyle('menu')]}>
+      modifiers={[pickerStyle(props.segmented ? 'segmented' : 'menu')]}>
       {props.options.map(([v, l]) => (
         <Text key={String(v)} modifiers={[tag(v)]}>
           {l}
@@ -65,6 +72,20 @@ export default function SettingsScreen() {
       </Stack.Toolbar>
       <Host style={{ flex: 1 }}>
         <Form modifiers={[scrollContentBackground('hidden')]}>
+          <Section title="Apariencia">
+            <Choose<Settings['appearance']>
+              label="Apariencia"
+              segmented
+              value={v.appearance}
+              options={[
+                ['auto', 'Sistema'],
+                ['light', 'Claro'],
+                ['dark', 'Oscuro'],
+              ]}
+              onChange={(appearance) => set({ appearance })}
+            />
+          </Section>
+
           <Section
             title="Conexión"
             footer={<Text>Automático usa UDP, con menos retraso, y TCP si la red bloquea UDP. Solo TCP sirve si UDP llega pero va mal.</Text>}>

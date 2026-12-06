@@ -7,6 +7,7 @@ import Animated from 'react-native-reanimated';
 import type { App } from '../../modules/enlace';
 import { errorText, stream } from '../lib/connect';
 import { Ambient, Glass } from '../lib/glass';
+import { Logo } from '../lib/logo';
 import { haptic, Pulse, rise } from '../lib/motion';
 import { type Pc, useStore } from '../lib/store';
 import { type Accent, accent, color, rounded } from '../lib/theme';
@@ -82,18 +83,22 @@ export default function Home() {
   }, []);
 
   const windowsPc = win.hub.state !== 'idle' && win.hub.state !== 'error' ? pcs.find((p) => p.id === win.pcId) : undefined;
+  const column = useColumn();
 
   return (
     <>
       <Ambient />
       <ScrollView style={{ flex: 1 }} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={s.page}>
+        <View style={[s.brand, { width: column }]} accessibilityRole="header" accessibilityLabel="Enlace">
+          <Logo size={48} />
+          <Text style={s.brandName}>Enlace</Text>
+        </View>
         {windowsPc ? <ActiveWindows pc={windowsPc} count={win.hub.open?.length ?? 0} state={win.hub.state} /> : null}
         {ready && pcs.length === 0 ? <Welcome /> : null}
         {pcs.map((pc, i) => (
           <PcBlock key={pc.id} pc={pc} index={i} busy={busy} onOpen={(a) => open(pc, a)} />
         ))}
       </ScrollView>
-      <Stack.Title large>Enlace</Stack.Title>
       <Stack.Toolbar placement="right">
         <Stack.Toolbar.Button icon="gearshape" accessibilityLabel="Ajustes" onPress={() => router.push('/settings')} />
         <Stack.Toolbar.Button icon="plus" accessibilityLabel="Añadir PC" onPress={() => edit()} />
@@ -102,8 +107,14 @@ export default function Home() {
   );
 }
 
-function PcBlock({ pc, index, busy, onOpen }: { pc: Pc; index: number; busy: string | null; onOpen: (a: App) => void }) {
+/** El ancho de la columna de la pagina: la marca, cada PC y sus tarjetas alinean con el. */
+function useColumn() {
   const { width } = useWindowDimensions();
+  return Math.min(width - 48, 1100);
+}
+
+function PcBlock({ pc, index, busy, onOpen }: { pc: Pc; index: number; busy: string | null; onOpen: (a: App) => void }) {
+  const avail = useColumn();
   const key = (a: App) => `${pc.id}/${a.host}/${a.id}`;
   const apps = [...pc.apps].sort((a, b) => order(a) - order(b));
   const items: Item[] = apps.map((a) => ({ key: key(a), ...describe(a), busy: busy === key(a), onPress: () => onOpen(a) }));
@@ -120,14 +131,16 @@ function PcBlock({ pc, index, busy, onOpen }: { pc: Pc; index: number; busy: str
     },
   });
 
-  const avail = Math.min(width - 48, 1100);
   const cols = Math.max(1, Math.min(4, Math.floor((avail + 16) / (250 + 16))));
   const cell = (avail - 16 * (cols - 1)) / cols;
 
   return (
     <View style={[s.block, { width: avail }]}>
-      <View style={s.blockHead}>
-        <View style={{ flex: 1, gap: 2 }}>
+      <View style={s.blockHead} accessibilityRole="header">
+        <View style={s.pcGlyph}>
+          <SymbolView name="desktopcomputer" size={20} weight="semibold" tintColor={color.second} />
+        </View>
+        <View style={{ flex: 1, gap: 1 }}>
           <Text style={s.pcName} numberOfLines={1}>
             {pc.name}
           </Text>
@@ -137,7 +150,7 @@ function PcBlock({ pc, index, busy, onOpen }: { pc: Pc; index: number; busy: str
         </View>
         <Glass interactive style={s.round}>
           <Pressable accessibilityRole="button" accessibilityLabel={`Editar ${pc.name}`} onPress={() => edit(pc.id)} hitSlop={6} style={s.roundHit}>
-            <SymbolView name="ellipsis" size={18} weight="semibold" tintColor={color.label} />
+            <SymbolView name="ellipsis" size={16} weight="semibold" tintColor={color.label} />
           </Pressable>
         </Glass>
       </View>
@@ -219,8 +232,8 @@ function Welcome() {
   return (
     <Animated.View entering={rise()} style={s.welcome}>
       <Glass style={s.welcomeCard}>
-        <View style={[s.glyph, s.hero]}>
-          <SymbolView name="link" size={36} weight="semibold" tintColor="white" />
+        <View style={{ marginBottom: 6 }}>
+          <Logo size={84} />
         </View>
         <Text style={s.welcomeTitle}>Tu PC, en el iPad</Text>
         <Text style={s.welcomeText}>El escritorio completo o cada ventana por separado, con mouse, teclado y trackpad.</Text>
@@ -243,20 +256,23 @@ function Welcome() {
 }
 
 const s = StyleSheet.create({
-  page: { paddingTop: 8, paddingBottom: 48, gap: 36, alignItems: 'center', flexGrow: 1 },
-  block: { gap: 14 },
-  blockHead: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 4 },
-  pcName: { color: color.label, fontSize: 26, fontWeight: '700', fontFamily: rounded },
-  address: { color: color.second, fontSize: 15 },
-  round: { width: 44, height: 44, borderRadius: 22 },
+  page: { paddingTop: 4, paddingBottom: 48, gap: 28, alignItems: 'center', flexGrow: 1 },
+  brand: { flexDirection: 'row', alignItems: 'center', gap: 14, paddingBottom: 4 },
+  brandName: { color: color.label, fontSize: 34, fontWeight: '800', fontFamily: rounded, letterSpacing: 0.2 },
+  block: { gap: 12 },
+  blockHead: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  pcGlyph: { width: 40, height: 40, borderRadius: 12, borderCurve: 'continuous', backgroundColor: color.fill, alignItems: 'center', justifyContent: 'center' },
+  pcName: { color: color.label, fontSize: 19, fontWeight: '600' },
+  address: { color: color.second, fontSize: 13 },
+  round: { width: 40, height: 40, borderRadius: 20 },
   roundHit: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 16 },
   tile: { borderRadius: 30, minHeight: 172 },
   tileHit: { flex: 1, padding: 18, gap: 16, justifyContent: 'space-between' },
   glyph: { width: 50, height: 50, borderRadius: 15, borderCurve: 'continuous', alignItems: 'center', justifyContent: 'center' },
-  tileTitle: { color: color.label, fontSize: 20, fontWeight: '700', fontFamily: rounded },
+  tileTitle: { color: color.label, fontSize: 19, fontWeight: '700', fontFamily: rounded },
   tileDetail: { color: color.second, fontSize: 14, lineHeight: 19 },
-  activeWrap: { width: '100%', maxWidth: 1100, paddingHorizontal: 24 },
+  activeWrap: { width: '100%', maxWidth: 1148, paddingHorizontal: 24 },
   active: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 14, padding: 14, paddingLeft: 20, borderRadius: 28 },
   activeTitle: { color: color.label, fontSize: 17, fontWeight: '600' },
   activeDetail: { color: color.second, fontSize: 14 },
@@ -267,7 +283,6 @@ const s = StyleSheet.create({
   capsuleLabel: { color: 'white', fontSize: 17, fontWeight: '600' },
   welcome: { flex: 1, justifyContent: 'center', width: '100%', maxWidth: 520, paddingHorizontal: 24 },
   welcomeCard: { borderRadius: 36, padding: 28, gap: 14, alignItems: 'center' },
-  hero: { width: 84, height: 84, borderRadius: 26, backgroundColor: color.tint, marginBottom: 6 },
   welcomeTitle: { color: color.label, fontSize: 30, fontWeight: '800', fontFamily: rounded, textAlign: 'center' },
   welcomeText: { color: color.second, fontSize: 17, lineHeight: 23, textAlign: 'center' },
   steps: { alignSelf: 'stretch', gap: 2, marginVertical: 8 },

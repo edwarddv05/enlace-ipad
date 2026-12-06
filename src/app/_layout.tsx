@@ -1,9 +1,9 @@
 import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from 'expo-router';
 import { useEffect } from 'react';
-import { useColorScheme } from 'react-native';
+import { Appearance, useColorScheme } from 'react-native';
 import { useReducedMotion } from 'react-native-reanimated';
 
-import { load } from '../lib/store';
+import { load, useStore } from '../lib/store';
 import { color } from '../lib/theme';
 
 /** Barras transparentes: en iOS 26 el sistema pone el Liquid Glass y el borde al desplazar. */
@@ -28,13 +28,19 @@ const glassSheet = {
 export default function Layout() {
   const dark = useColorScheme() === 'dark';
   const reduced = useReducedMotion();
+  const appearance = useStore().settings.appearance;
   useEffect(() => {
     load();
   }, []);
+  // Claro u oscuro a eleccion: toda la app, colores del sistema incluidos.
+  useEffect(() => {
+    Appearance.setColorScheme(appearance === 'auto' ? 'unspecified' : appearance);
+  }, [appearance]);
   return (
     <ThemeProvider value={dark ? DarkTheme : DefaultTheme}>
       <Stack screenOptions={{ ...glassHeader, animation: reduced ? 'fade' : 'default' }}>
-        <Stack.Screen name="index" options={{ headerLargeTitleEnabled: true }} />
+        {/* La marca, con su logo, va en la pagina: la barra solo lleva los botones. */}
+        <Stack.Screen name="index" options={{ title: '' }} />
         <Stack.Screen name="windows" />
         <Stack.Screen name="pc" options={glassSheet} />
         <Stack.Screen name="settings" options={glassSheet} />
