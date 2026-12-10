@@ -2,6 +2,7 @@ appId: com.edwarddv05.enlace
 ---
 - launchApp:
     stopApp: true
+- runFlow: {when: {notVisible: "Ajustes"}, commands: [{tapOn: {text: "Show Sidebar", optional: true}}]}
 - tapOn: "Ajustes"
 - takeScreenshot: 8-ajustes
 - scrollUntilVisible: {element: "Compresión", direction: DOWN, optional: true}
@@ -15,6 +16,7 @@ appId: com.edwarddv05.enlace
 - waitForAnimationToEnd:
     timeout: 3000
 - takeScreenshot: 8c-inicio-oscuro
+- runFlow: {when: {notVisible: "Ajustes"}, commands: [{tapOn: {text: "Show Sidebar", optional: true}}]}
 - tapOn: "Ajustes"
 - tapOn: "Sistema"
 - tapOn: "Medir 4:4:4 ahora"
