@@ -2,7 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useSyncExternalStore } from 'react';
 
 import Enlace, { type App, type PcApp, type PcWindow, type WindowsState } from '../../modules/enlace';
-import { probe } from './connect';
+import { quality } from './connect';
 import { get as getStore, type Pc } from './store';
 
 /**
@@ -118,11 +118,7 @@ export async function connect(pc: Pc, fresh = false) {
       .catch(() => {});
   }
   const s = getStore().settings;
-  let chroma444 = s.color === '444';
-  if (s.color === 'auto') {
-    const p = await probe();
-    chroma444 = p.ok && p.hardware;
-  }
+  const { chroma444, scale, saver } = await quality(s);
   await Enlace.windowsConnect({
     url: pc.url,
     hostId: pc.hostId,
@@ -133,12 +129,14 @@ export async function connect(pc: Pc, fresh = false) {
     kbps: s.mbps * 1000,
     tcpOnly: s.transport === 'tcp',
     chroma444,
-    scale: s.windowScale,
+    scale,
+    saver,
     sensitivity: s.sensitivity,
     naturalScroll: s.naturalScroll,
   });
 }
 
+export const setSaver = (on: boolean) => Enlace.windowsSaver(on);
 export const disconnect = () => Enlace.windowsDisconnect();
 
 export function refreshList() {

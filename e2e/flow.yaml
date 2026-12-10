@@ -5,6 +5,7 @@ appId: com.edwarddv05.enlace
 - tapOn: {text: "Añadir PC", index: 0}
 - tapOn: "Dirección.*"
 - inputText: "localhost:8443"
+- tapOn: "Siguiente"
 - tapOn: "PIN.*"
 - inputText: "1234"
 - takeScreenshot: 2-formulario
@@ -19,10 +20,12 @@ appId: com.edwarddv05.enlace
     timeout: 40000
 - takeScreenshot: 4-menu
 - tapOn: {text: "F5", optional: true}
-- tapOn: {text: "Aumentar escala", optional: true}
+- tapOn: {text: "Acercar", optional: true}
 - tapOn: {text: "Estadísticas", optional: true}
 - tapOn: {text: "Teclado", optional: true}
 - takeScreenshot: 4b-teclado
+- tapOn: {text: "Modo ahorro", optional: true}
+- takeScreenshot: 4c-ahorro
 - inputText: "hola"
 - tapOn: {text: "Teclado", optional: true}
 - tapOn: {text: "Ocultar", optional: true}

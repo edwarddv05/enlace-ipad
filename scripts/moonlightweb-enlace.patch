@@ -22,6 +22,52 @@ index 2fa6b3b..8854b6d 100644
                                                   # mmdevapi: ActivateAudioInterfaceAsync, the
                                                   # focused-app loopback (AppAudioCapture).
                                                   mmdevapi)
+diff --git a/backend/native-host/include/mw/native/EnlaceTuning.h b/backend/native-host/include/mw/native/EnlaceTuning.h
+new file mode 100644
+index 0000000..1dd413f
+--- /dev/null
++++ b/backend/native-host/include/mw/native/EnlaceTuning.h
+@@ -0,0 +1,19 @@
++/*
++ * Enlace: what the iPad asks of the encoders while a stream runs — its normal
++ * quality and its saver mode (the `enlacelink` message). One client per worker
++ * process: the display's session and the windows' read the same values.
++ */
++#pragma once
++
++#include <atomic>
++
++namespace mw::native::enlace {
++
++/// The lowest QP NVENC may spend on a HEVC or H.264 picture; 0 is the engine's
++/// own (NvencConfig.cpp). Read at each change of bitrate.
++inline std::atomic<int> minQp{0};
++
++/// The audio's bitrate in kbit/s; 0 is the engine's own (OpusEncoder.h).
++inline std::atomic<int> audioKbps{0};
++
++} // namespace mw::native::enlace
+diff --git a/backend/native-host/include/mw/native/NativeHost.h b/backend/native-host/include/mw/native/NativeHost.h
+index c6967e1..6fe0b56 100644
+--- a/backend/native-host/include/mw/native/NativeHost.h
++++ b/backend/native-host/include/mw/native/NativeHost.h
+@@ -347,6 +347,16 @@ public:
+     /// any thread; a report on a session that is not running is dropped.
+     virtual void reportLink(const LinkFeedback& feedback) = 0;
+ 
++    /// Enlace: how low, in kbps, the link may take the rate, in place of a
++    /// share of the ceiling (RateGovernor::setFloorKbps); 0 for that share.
++    /// Windows only. Safe from any thread.
++    virtual void setLinkFloor(int /*kbps*/) {}
++
++    /// Enlace: once nothing has moved for two seconds, no more than @p fps
++    /// re-sent pictures a second, whatever setFrameFloorFps asked; 0 for no
++    /// such limit. Windows only. Safe from any thread.
++    virtual void setStillFloorFps(int /*fps*/) {}
++
+     /// The client's display changed under a running session — its window
+     /// moved to another screen, or its refresh rate changed. Same contract as
+     /// SessionConfig::clientRefreshMilliHz / clientVsync: the stream's cadence
 diff --git a/backend/native-host/include/mw/native/SessionConfig.h b/backend/native-host/include/mw/native/SessionConfig.h
 index 09ce5f7..67a4d3f 100644
 --- a/backend/native-host/include/mw/native/SessionConfig.h
@@ -69,6 +115,50 @@ index 0000000..024b1f5
 +int runWindowCaptureHelper(int argc, char* argv[]);
 +
 +} // namespace mw::native
+diff --git a/backend/native-host/src/audio/OpusEncoder.cpp b/backend/native-host/src/audio/OpusEncoder.cpp
+index 39a8cb9..299a26a 100644
+--- a/backend/native-host/src/audio/OpusEncoder.cpp
++++ b/backend/native-host/src/audio/OpusEncoder.cpp
+@@ -18,6 +18,7 @@
+ #include "OpusEncoder.h"
+ 
+ #include "../core/Log.h"
++#include "mw/native/EnlaceTuning.h"
+ 
+ #include <opus.h>
+ 
+@@ -41,6 +42,7 @@ bool OpusEncoder::open(std::string& error, int frameSamples)
+         return false;
+     }
+     m_FrameSamples = frameSamples;
++    m_EnlaceKbps = 0;
+     int err = OPUS_OK;
+     m_Encoder =
+         opus_encoder_create(kSampleRate, kChannels, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &err);
+@@ -67,6 +69,10 @@ bool OpusEncoder::open(std::string& error, int frameSamples)
+ size_t OpusEncoder::encode(const float* interleaved, std::vector<uint8_t>& out)
+ {
+     if (!m_Encoder || !interleaved) return 0;
++    if (const int kbps = enlace::audioKbps.load(std::memory_order_relaxed); kbps != m_EnlaceKbps) {
++        m_EnlaceKbps = kbps;
++        opus_encoder_ctl(m_Encoder, OPUS_SET_BITRATE(kbps > 0 ? kbps * 1000 : kBitrate));
++    }
+     if (out.size() < kMaxPacketBytes) out.resize(kMaxPacketBytes);
+     const opus_int32 n = opus_encode_float(m_Encoder, interleaved, m_FrameSamples, out.data(),
+                                            static_cast<opus_int32>(out.size()));
+diff --git a/backend/native-host/src/audio/OpusEncoder.h b/backend/native-host/src/audio/OpusEncoder.h
+index 52d30a2..82cc5fb 100644
+--- a/backend/native-host/src/audio/OpusEncoder.h
++++ b/backend/native-host/src/audio/OpusEncoder.h
+@@ -45,6 +45,8 @@ public:
+     static constexpr int kChannels = 2;
+     static constexpr int kFrameSamples = 240;
+     static constexpr int kBitrate = 128000;
++    /// Enlace: the rate last set from EnlaceTuning.h, kbit/s; 0 is kBitrate.
++    int m_EnlaceKbps = 0;
+ 
+     OpusEncoder() = default;
+     ~OpusEncoder();
 diff --git a/backend/native-host/src/audio/windows/WasapiLoopback.cpp b/backend/native-host/src/audio/windows/WasapiLoopback.cpp
 index 4fa83b5..588bd9a 100644
 --- a/backend/native-host/src/audio/windows/WasapiLoopback.cpp
@@ -903,6 +993,143 @@ index 0000000..d194e91
 +};
 +
 +} // namespace mw::native::capture
+diff --git a/backend/native-host/src/encode/RateGovernor.h b/backend/native-host/src/encode/RateGovernor.h
+index b6682cb..7239b48 100644
+--- a/backend/native-host/src/encode/RateGovernor.h
++++ b/backend/native-host/src/encode/RateGovernor.h
+@@ -255,6 +255,7 @@ public:
+                            retransQuiet && !overflowed;
+ 
+         if (overuse) {
++            m_OveruseRun++;
+             m_QuietSinceMs = nowMs;
+             m_HoldUntilMs = nowMs + kHoldAfterCutMs;
+             m_Overuses++;
+@@ -273,6 +274,7 @@ public:
+             rearmGoodSample(nowMs);
+             return changed;
+         }
++        m_OveruseRun = 0;
+         // No queue growing: the sample taken at the start of the window was
+         // carried all through it.
+         if (nowMs - m_GoodSampleMs >= kGoodHoldMs) {
+@@ -456,6 +458,18 @@ public:
+     /// cut under the rate they overflowed at. Off, where it starts, the
+     /// governor does not read them at all; the session turns it on unless the
+     /// bench's ovfgood=0 says otherwise (overflowLowersGoodByDefault).
++    /// Enlace: the floor itself, kbps, in place of a share of the setting; 0
++    /// for the share. A share of a 100 Mbit/s ceiling is 20 Mbit/s, which a
++    /// desktop rarely reaches: on a Wi-Fi that carries five, every cut above
++    /// it changed nothing and the queue grew. With a floor of its own, a link
++    /// bad for several reports in a row is also cut from what the stream
++    /// really sends (noteSent) rather than from a target it never fills.
++    void setFloorKbps(int kbps) { m_FloorKbps = kbps > 0 ? kbps : 0; }
++    /// What the stream sent lately at its busiest, kbps.
++    void noteSent(int kbps) { m_SentKbps = kbps > 0 ? kbps : 0; }
++    static constexpr int kSentAfterOveruses = 3;
++    static constexpr int kSentMinKbps = 6000;
++
+     void setOverflowLowersGood(bool on) { m_OverflowLowersGood = on; }
+     bool overflowLowersGood() const { return m_OverflowLowersGood; }
+     /// Reports that carried shed frames, while the rule is on.
+@@ -486,6 +500,7 @@ public:
+     int settingKbps() const { return m_Setting; }
+     int floorKbps() const
+     {
++        if (m_FloorKbps > 0) return m_FloorKbps < m_Setting ? m_FloorKbps : m_Setting;
+         const int pct = static_cast<int>(static_cast<int64_t>(m_Setting) * m_FloorPercent / 100);
+         return pct > kFloorKbps ? pct : kFloorKbps;
+     }
+@@ -559,12 +574,19 @@ private:
+     /// default (the guests' feed), which stays.
+     int backlogFloorKbps() const
+     {
++        if (m_FloorKbps > 0 && m_FloorKbps < kBacklogFloorKbps) return floorKbps();
+         return m_FloorPercent > kFloorPercent ? floorKbps() : kBacklogFloorKbps;
+     }
+ 
+     bool cut(int64_t nowMs)
+     {
+-        int next = m_Target - m_Target * kCutPercent / 100;
++        int from = m_Target;
++        if (m_FloorKbps > 0 && m_SentKbps > 0 && m_OveruseRun >= kSentAfterOveruses) {
++            const int sent = m_SentKbps * 3 / 2;
++            const int anchor = sent > kSentMinKbps ? sent : kSentMinKbps;
++            if (from > anchor) from = anchor;
++        }
++        int next = from - from * kCutPercent / 100;
+         const int floor = m_Backlogged ? backlogFloorKbps() : floorKbps();
+         if (next < floor) next = floor;
+         if (next > m_Setting) next = m_Setting;
+@@ -620,6 +642,9 @@ private:
+     bool m_OverflowLowersGood = false; ///< ovfgood=
+     int m_Overflows = 0;
+     int m_FloorPercent = kFloorPercent;
++    int m_FloorKbps = 0;  ///< Enlace's floor; 0 for the share
++    int m_SentKbps = 0;   ///< noteSent
++    int m_OveruseRun = 0; ///< reports of overuse since the last without
+     int m_Setting = 20000;
+     int m_Target = 20000;
+     int64_t m_QuietSinceMs = 0;
+diff --git a/backend/native-host/src/encode/windows/NvencConfig.cpp b/backend/native-host/src/encode/windows/NvencConfig.cpp
+index 1360c07..82eaf2e 100644
+--- a/backend/native-host/src/encode/windows/NvencConfig.cpp
++++ b/backend/native-host/src/encode/windows/NvencConfig.cpp
+@@ -19,12 +19,23 @@
+ 
+ #include "../ConfigFingerprint.h"
+ #include "../RateControl.h"
++#include "mw/native/EnlaceTuning.h"
+ 
+ #include <cstring>
+ 
+ namespace mw::native::encode {
+ namespace {
+ 
++/// Enlace's QP floor, as it stands, over the engine's 18.
++void applyEnlaceQp(NV_ENC_CONFIG& config, const NvencPlan& plan)
++{
++    if (!plan.enlaceQp) return;
++    const int asked = enlace::minQp.load(std::memory_order_relaxed);
++    const auto qp = static_cast<uint32_t>(asked > 0 ? asked : 18);
++    config.rcParams.enableMinQP = 1;
++    config.rcParams.minQP = {qp, qp, qp};
++}
++
+ /// The engine's own preset: P1, the fastest, since the bench of 04/09/2026
+ /// (`docs/bench-native-host.md`).
+ ///
+@@ -202,6 +213,8 @@ bool buildNvencConfig(const NvencRequest& request, const NvencPreset& preset, NV
+         config.rcParams.enableMinQP = 1;
+         config.rcParams.minQP = {qp, qp, qp};
+     }
++    plan.enlaceQp = tuning.nvencMinQp == 0 && codec != Codec::Av1;
++    applyEnlaceQp(config, plan);
+ 
+     // ── Codec-specific: parameter sets and intra-refresh ────────────────────
+     // repeatSPSPPS matters for the browser: its decoder configures itself from
+@@ -358,6 +371,7 @@ bool buildNvencConfig(const NvencRequest& request, const NvencPreset& preset, NV
+ void retargetNvencConfig(NV_ENC_CONFIG& config, NvencPlan& plan, int bitrateKbps)
+ {
+     plan.bitrateKbps = bitrateKbps;
++    applyEnlaceQp(config, plan);
+     config.rcParams.averageBitRate = static_cast<uint32_t>(bitrateKbps) * 1000u;
+     config.rcParams.maxBitRate = config.rcParams.averageBitRate;
+     if (plan.fps > 0) {
+diff --git a/backend/native-host/src/encode/windows/NvencConfig.h b/backend/native-host/src/encode/windows/NvencConfig.h
+index f437ef8..4b2ddaf 100644
+--- a/backend/native-host/src/encode/windows/NvencConfig.h
++++ b/backend/native-host/src/encode/windows/NvencConfig.h
+@@ -76,6 +76,9 @@ struct NvencPlan
+     /// The bench's VBV override, so setBitrate sizes the buffer by the same
+     /// rule as init. 0 is the engine's own rule.
+     int vbvFrames = 0;
++    /// The QP floor follows Enlace's (EnlaceTuning.h): HEVC and H.264, with no
++    /// floor named by the bench.
++    bool enlaceQp = false;
+ };
+ 
+ const GUID& nvencCodecGuid(Codec codec);
 diff --git a/backend/native-host/src/platform/linux/LinuxSession.cpp b/backend/native-host/src/platform/linux/LinuxSession.cpp
 index 65eb067..8251028 100644
 --- a/backend/native-host/src/platform/linux/LinuxSession.cpp
@@ -926,7 +1153,7 @@ index 65eb067..8251028 100644
              const int timeoutMs = refineSoon ? refineTimeoutMs : idleTimeoutMs;
  
 diff --git a/backend/native-host/src/platform/windows/WindowsSession.cpp b/backend/native-host/src/platform/windows/WindowsSession.cpp
-index 51698c2..43f4c02 100644
+index 51698c2..06cddc2 100644
 --- a/backend/native-host/src/platform/windows/WindowsSession.cpp
 +++ b/backend/native-host/src/platform/windows/WindowsSession.cpp
 @@ -19,6 +19,7 @@
@@ -981,7 +1208,18 @@ index 51698c2..43f4c02 100644
          startAudio();
  
          // The first frame must be a keyframe — a client has nothing to decode
-@@ -1325,6 +1333,10 @@ private:
+@@ -830,6 +838,10 @@ public:
+ 
+     void setTargetBitrate(int kbps) override { m_PendingBitrate.store(kbps); }
+ 
++    void setLinkFloor(int kbps) override { m_LinkFloorKbps.store(kbps); }
++
++    void setStillFloorFps(int fps) override { m_StillFloorFps.store(fps > 0 ? fps : 0); }
++
+     void reportLink(const LinkFeedback& feedback) override
+     {
+         // Kept for the loop, which owns the governor. Two reports between two
+@@ -1325,6 +1337,10 @@ private:
          // startCapture() takes it from there.
          const bool attached = platform::attachThread();
  
@@ -992,7 +1230,7 @@ index 51698c2..43f4c02 100644
          // Which output the display is now — before either backend is asked
          // for it by index. See locateOutput().
          if (!locateOutput(error)) return false;
-@@ -1454,6 +1466,41 @@ private:
+@@ -1454,6 +1470,41 @@ private:
          return false;
      }
  
@@ -1034,7 +1272,7 @@ index 51698c2..43f4c02 100644
      /// Windows.Graphics.Capture on the display (the caller has asked
      /// WgcCapture::available first): m_Capture and m_CaptureApi set. False
      /// with start()'s reason.
-@@ -2046,6 +2093,16 @@ private:
+@@ -2046,6 +2097,16 @@ private:
              }
          }
  
@@ -1051,7 +1289,7 @@ index 51698c2..43f4c02 100644
          // buildPipeline() releases the old converter and encoder before it
          // builds the new ones — see there.
          if (!buildPipeline(frameWidth, frameHeight, error)) {
-@@ -2343,6 +2400,15 @@ private:
+@@ -2343,6 +2404,15 @@ private:
          // stop() promptly, long enough that an idle desktop costs nothing.
          constexpr int kAcquireTimeoutMs = 100;
  
@@ -1067,7 +1305,20 @@ index 51698c2..43f4c02 100644
          // How long a perfectly still desktop may go without sending anything,
          // when the client has asked for nothing in particular.
          //
-@@ -2815,6 +2881,19 @@ private:
+@@ -2473,8 +2543,11 @@ private:
+         // from a page. Only a lower interval than the liveness floor is ever
+         // taken, so a client cannot ask to be sent LESS than the receiver needs
+         // to tell this stream from a dead one.
+-        auto floorIntervalUs = [this, kIdleFloorUs]() -> int64_t {
++        auto floorIntervalUs = [this, kIdleFloorUs, &lastRealUs]() -> int64_t {
+             int fps = m_FloorFps.load(std::memory_order_relaxed);
++            if (const int still = m_StillFloorFps.load(std::memory_order_relaxed);
++                still > 0 && fps > still && steadyNowUs() - lastRealUs > 2000 * 1000)
++                fps = still;
+             if (fps <= 0) return kIdleFloorUs;
+             if (m_Config.fps > 0 && fps > m_Config.fps) fps = m_Config.fps;
+             const int64_t interval = 1000000 / fps;
+@@ -2815,6 +2888,19 @@ private:
              emitLater(frameNumber, stamps);
              noteReal();
          };
@@ -1087,7 +1338,23 @@ index 51698c2..43f4c02 100644
  
          m_LoopStartUs = steadyNowUs();
          m_LoopGateGen = m_DesktopGate ? m_DesktopGate->generation() : 0;
-@@ -2944,8 +3023,15 @@ private:
+@@ -2902,6 +2988,15 @@ private:
+             {
+                 LinkFeedback fb;
+                 const int64_t nowMs = steadyNowUs() / 1000;
++                if (m_SentSinceMs == 0) m_SentSinceMs = nowMs;
++                if (const int64_t span = nowMs - m_SentSinceMs; span >= 500) {
++                    const int kbps = static_cast<int>(m_SentBytes * 8 / span);
++                    m_SentPeakKbps = std::max(kbps, m_SentPeakKbps * 85 / 100);
++                    m_SentBytes = 0;
++                    m_SentSinceMs = nowMs;
++                    governor.noteSent(m_SentPeakKbps);
++                }
++                governor.setFloorKbps(m_LinkFloorKbps.load(std::memory_order_relaxed));
+                 if (takeLinkFeedback(fb)) {
+                     if (governor.report(fb, nowMs))
+                         applyGovernor(
+@@ -2944,8 +3039,15 @@ private:
              // wait — a client that asked for nothing still sleeps the full
              // 100 ms on an idle desktop.
              const int64_t idleIntervalUs = floorIntervalUs();
@@ -1105,7 +1372,7 @@ index 51698c2..43f4c02 100644
                                            : kAcquireTimeoutMs;
              // A picture held for the decode credit or the link is looked at
              // every millisecond: it goes the moment the credit is back.
-@@ -3243,12 +3329,15 @@ private:
+@@ -3243,12 +3345,15 @@ private:
              // did not, so it is re-converted from our own copy with the cursor
              // at its new place.
              if (status == capture::AcquireStatus::PointerOnly) {
@@ -1127,7 +1394,23 @@ index 51698c2..43f4c02 100644
                  m_CursorDirty.store(false);
                  const int64_t submittedUs = steadyNowUs();
                  if (!m_Pipeline->convertHeld(*m_Capture, m_Capture->cursor(), cursorDraw(),
-@@ -4083,6 +4172,7 @@ private:
+@@ -3536,6 +3641,7 @@ private:
+                 return false;
+             }
+             m_LastEmitBytes = d.bytes;
++            m_SentBytes += static_cast<int64_t>(d.bytes);
+             m_LastEmitQp = d.qp;
+             m_Link.sent(d.encodedUs, d.bytes, d.linkKbps);
+             if (d.sent) {
+@@ -3653,6 +3759,7 @@ private:
+ 
+         noteFirstKeyframe(encoded);
+         m_LastEmitBytes = encoded.size;
++        m_SentBytes += static_cast<int64_t>(encoded.size);
+         m_LastEmitQp = encoded.avgQp;
+         m_Link.sent(steadyNowUs(), encoded.size, m_LinkKbps);
+ 
+@@ -4083,6 +4190,7 @@ private:
      /// Mouse Keys are the fallback, for a host where it could not be made.
      void keepPointerShown()
      {
@@ -1135,6 +1418,67 @@ index 51698c2..43f4c02 100644
          bool ownMouse = false;
          {
              std::lock_guard<std::mutex> lock(m_InputMutex);
+@@ -5192,6 +5300,13 @@ private:
+     std::vector<uint8_t> m_CursorScratch;
+     /// Zero means "no change pending". Exchanged by the loop each iteration.
+     std::atomic<int> m_PendingBitrate{0};
++    /// Enlace: the governor's floor (setLinkFloor), and what the stream sent
++    /// over the last half second, the loop's alone.
++    std::atomic<int> m_LinkFloorKbps{0};
++    std::atomic<int> m_StillFloorFps{0};
++    int64_t m_SentBytes = 0;
++    int64_t m_SentSinceMs = 0;
++    int m_SentPeakKbps = 0;
+ 
+     /// The size the session was opened at, which the cap scales FROM — never
+     /// from the current one, or a run of reductions would compound.
+diff --git a/backend/native-host/tests/test_rate_control.cpp b/backend/native-host/tests/test_rate_control.cpp
+index c96a78c..06c6fca 100644
+--- a/backend/native-host/tests/test_rate_control.cpp
++++ b/backend/native-host/tests/test_rate_control.cpp
+@@ -1124,6 +1124,42 @@ void run_rate_control_tests()
+         CHECK_EQ(c.currentFps, 60);
+     }
+ 
++    SECTION("RateGovernor — Enlace's floor: a bad link is cut from what is really sent");
++    {
++        const auto bad = [](RateGovernor& g, int reports) {
++            LinkFeedback fb;
++            fb.owdRiseMs = 80;
++            for (int i = 1; i <= reports; i++)
++                g.report(fb, i * 500);
++        };
++        // The engine's own: a fifth of the setting, whatever is sent.
++        RateGovernor share;
++        share.start(100000, 0);
++        share.noteSent(5000);
++        bad(share, 40);
++        CHECK_EQ(share.targetKbps(), 20000);
++
++        // A floor of its own: one bad report cuts a fifth as ever, several in
++        // a row go under what is sent, and never under the floor.
++        RateGovernor g;
++        g.start(100000, 0);
++        g.setFloorKbps(1500);
++        g.noteSent(5000);
++        bad(g, 1);
++        CHECK_EQ(g.targetKbps(), 80000);
++        RateGovernor h;
++        h.start(100000, 0);
++        h.setFloorKbps(1500);
++        h.noteSent(5000);
++        bad(h, 4);
++        CHECK(h.targetKbps() < 6000);
++        bad(h, 40);
++        CHECK_EQ(h.targetKbps(), 1500);
++        // Never over a ceiling under the floor.
++        h.setSetting(1000);
++        CHECK_EQ(h.floorKbps(), 1000);
++    }
++
+     SECTION("VA-API's QP floor — 18 by default (§32.28), the bench's vaminqp= over it, -1 none");
+     {
+         CHECK_EQ(kVaapiMinQp, 18);
 diff --git a/backend/src/common/PrivilegedPlace.cpp b/backend/src/common/PrivilegedPlace.cpp
 index ef113e3..5d0f426 100644
 --- a/backend/src/common/PrivilegedPlace.cpp
@@ -1591,16 +1935,18 @@ index 928e7d7..930694d 100644
  
      switch (read.kind) {
 diff --git a/backend/src/streaming/DataChannelRelay.cpp b/backend/src/streaming/DataChannelRelay.cpp
-index 426b2ad..9b0fd9c 100644
+index 426b2ad..7cc850f 100644
 --- a/backend/src/streaming/DataChannelRelay.cpp
 +++ b/backend/src/streaming/DataChannelRelay.cpp
-@@ -17,8 +17,23 @@
+@@ -17,8 +17,25 @@
  
  #include "DataChannelRelay.h"
  #include "common/PrivilegedPlace.h"
 +#include "common/OwnerAccount.h"
  #include "AudioPathLog.h"
  #include "ClipboardBridge.h"
++
++#include <algorithm>
 +
 +#include <QClipboard>
 +#include <QDir>
@@ -1618,7 +1964,7 @@ index 426b2ad..9b0fd9c 100644
  #include "InputActivity.h"
  #include "InputMessageCodec.h"
  #include "PacketMarking.h"
-@@ -42,6 +57,7 @@ extern "C" {
+@@ -42,6 +59,7 @@ extern "C" {
  #include <QDir>
  #include <QFileInfo>
  #include <QJsonArray>
@@ -1626,7 +1972,7 @@ index 426b2ad..9b0fd9c 100644
  #include <QRandomGenerator>
  #include <QJsonDocument>
  #include <QJsonObject>
-@@ -59,6 +75,21 @@ extern "C" {
+@@ -59,6 +77,21 @@ extern "C" {
  #include <random>
  #include <cstring>
  
@@ -1648,7 +1994,7 @@ index 426b2ad..9b0fd9c 100644
  // ============================================================================
  // HEVC VPS/SPS patching helpers
  // Chrome Windows HEVC decoder may produce a black frame from the initial
-@@ -470,6 +501,232 @@ static bool patchHevcKeyframe(QByteArray& data)
+@@ -470,6 +503,232 @@ static bool patchHevcKeyframe(QByteArray& data)
  
  // ============================================================================
  
@@ -1881,7 +2227,7 @@ index 426b2ad..9b0fd9c 100644
  DataChannelRelay::DataChannelRelay(IMediaEngine* engine, QObject* parent)
      : RelayBase(parent)
      , m_Shim(engine)
-@@ -1401,13 +1658,49 @@ void DataChannelRelay::createDataChannels()
+@@ -1401,13 +1660,59 @@ void DataChannelRelay::createDataChannels()
              if (m_ClipboardEnabled) {
                  // Advertise clipboard sync, then push the current host
                  // clipboard once so copy-before-connect pastes locally.
@@ -1904,6 +2250,16 @@ index 426b2ad..9b0fd9c 100644
              }
  
 +#ifdef Q_OS_WIN
++            // Enlace: the motion channel, and the saver mode's enlacelink.
++            if (m_MotionDc) {
++                const QJsonObject caps{{QStringLiteral("type"), QStringLiteral("enlacecaps")},
++                                       {QStringLiteral("motion"), kMotionChannelId},
++                                       {QStringLiteral("link"), true}};
++                try {
++                    m_InputDc->send(QJsonDocument(caps).toJson(QJsonDocument::Compact).toStdString());
++                } catch (const std::exception&) {}
++            }
++
 +            // Enlace: the windows mode is there (EnlacePC answers the rest).
 +            if (m_WindowsDc) {
 +                const QJsonObject win{{QStringLiteral("type"), QStringLiteral("windowscaps")},
@@ -1933,7 +2289,7 @@ index 426b2ad..9b0fd9c 100644
              // Whether this host recreates WebHID devices: the page sends the
              // devices it was asked to from this answer.
              sendHidCaps();
-@@ -1454,6 +1747,158 @@ void DataChannelRelay::createDataChannels()
+@@ -1454,6 +1759,190 @@ void DataChannelRelay::createDataChannels()
          });
      }
  
@@ -1969,6 +2325,33 @@ index 426b2ad..9b0fd9c 100644
 +        }
 +    }
 +#endif
++
++    // --- Motion DataChannel (Enlace: the pointer) ---
++    // The input channel is ordered and reliable: on a bad Wi-Fi one lost move
++    // held back every move, click and key after it for a retransmission. The
++    // moves go here instead, unordered and never sent again. Each carries the
++    // whole way travelled, not the last step, so the next one makes up for
++    // any that were lost; and how many button messages came before it, so a
++    // click still on its way lands where it was made (onMotion).
++    {
++        rtc::DataChannelInit motionConfig;
++        motionConfig.negotiated = true;
++        motionConfig.id = kMotionChannelId;
++        motionConfig.reliability.unordered = true;
++        motionConfig.reliability.maxRetransmits = 0;
++        m_MotionDc = m_Pc->createDataChannel("motion", motionConfig);
++        if (m_MotionDc)
++            m_MotionDc->onMessage([this](const std::variant<rtc::binary, rtc::string>& msg) {
++                const auto* text = std::get_if<rtc::string>(&msg);
++                if (!text || text->size() > 4096) return;
++                const QJsonObject o =
++                    QJsonDocument::fromJson(QByteArray::fromStdString(*text)).object();
++                std::lock_guard<std::mutex> lk(m_InputMutex);
++                if (m_Stopping.load() || !m_Connected || !m_Shim) return;
++                m_Shim->noteClientAlive();
++                onMotion(o, false);
++            });
++    }
 +
 +    // --- Camera DataChannel (Enlace: the iPad's camera as this PC's webcam) ---
 +    // One JPEG picture per message, unordered and given up after 150 ms: a
@@ -2067,6 +2450,11 @@ index 426b2ad..9b0fd9c 100644
 +                                if (engine) engine->setWindowsStreaming(on);
 +                            },
 +                            native->clientBitrateKbps());
++                        if (!m_EnlaceLink.isEmpty())
++                            m_WindowStreams->setBudget(m_EnlaceLink["kbps"].toInt(0),
++                                                       m_EnlaceLink["fps"].toInt(0),
++                                                       m_EnlaceLink["floor"].toInt(0),
++                                                       m_EnlaceLink["saver"].toBool(false));
 +                    }
 +                    const std::weak_ptr<enlace::WindowStreams> streams = m_WindowStreams;
 +                    auto reply = [say, streams](const std::string& line) {
@@ -2092,7 +2480,64 @@ index 426b2ad..9b0fd9c 100644
      // --- HID DataChannel (the HID passthrough's input reports, plan P2) ---
      // Unordered and never retransmitted: each report carries the device's
      // whole state, so the next one repairs a loss, and the page sends an
-@@ -1949,6 +2394,10 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
+@@ -1922,6 +2411,56 @@ void DataChannelRelay::endFromSignaling()
+ // clipboard bridge hops to the main thread on its own, and the one piece of
+ // video state touched (requestidr) goes under m_VideoMutex.
+ 
++void DataChannelRelay::onMotion(const QJsonObject& m, bool withButton)
++{
++    if (!InputMsg::allowed(QStringLiteral("mousemove"), m_InputPolicy)) return;
++    const double run = m["e"].toDouble(0), seq = m["s"].toDouble(0), buttons = m["b"].toDouble(0);
++    if (run != m_MotionRun) {
++        // A client that began again counts from zero.
++        if (run < m_MotionRun) return;
++        m_MotionRun = run;
++        m_MotionSeq = -1;
++        m_MotionX = m_MotionY = m_MotionButtons = 0;
++        m_MotionWaiting = {};
++    }
++    if (seq <= m_MotionSeq) return;
++    const int64_t nowUs = steadyUs();
++    // A button that never came (its message could not be sent) holds nothing.
++    if (!withButton && buttons > m_MotionButtons && !m_MotionWaiting.isEmpty() &&
++        nowUs - m_MotionWaitUs > 3000000) {
++        m_MotionButtons = buttons;
++        m_MotionWaiting = {};
++    }
++    if (!withButton && buttons > m_MotionButtons) {
++        if (m_MotionWaiting.isEmpty()) m_MotionWaitUs = nowUs;
++        // A button pressed before this move has not arrived: the move after it.
++        if (m_MotionWaiting.isEmpty() || seq > m_MotionWaiting["s"].toDouble(0)) m_MotionWaiting = m;
++        return;
++    }
++    m_MotionSeq = seq;
++    InputActivity::noteIfActivity(QStringLiteral("mousemove"));
++    const double x = m["tx"].toDouble(0), y = m["ty"].toDouble(0);
++    const double dx = std::clamp(x - m_MotionX, -32000.0, 32000.0);
++    const double dy = std::clamp(y - m_MotionY, -32000.0, 32000.0);
++    m_MotionX = x;
++    m_MotionY = y;
++    if (m.contains(QLatin1String("x")))
++        m_Shim->sendMousePosition(static_cast<short>(m["x"].toInt(0)), static_cast<short>(m["y"].toInt(0)),
++                                  static_cast<short>(m["w"].toInt(0)), static_cast<short>(m["h"].toInt(0)));
++    else if (dx != 0 || dy != 0)
++        m_Shim->sendMouseMove(static_cast<short>(dx), static_cast<short>(dy));
++}
++
++void DataChannelRelay::onMotionButton(const QJsonObject& m)
++{
++    if (m["e"].toDouble(0) != m_MotionRun) return;
++    m_MotionButtons = std::max(m_MotionButtons, m["b"].toDouble(0));
++    if (m_MotionWaiting.isEmpty() || m_MotionWaiting["b"].toDouble(0) > m_MotionButtons) return;
++    const QJsonObject next = m_MotionWaiting;
++    m_MotionWaiting = {};
++    onMotion(next, false);
++}
++
+ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs)
+ {
+     if (m_Stopping.load() || !m_Connected) return;
+@@ -1949,6 +2488,10 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
      if (!InputMsg::allowed(type, m_InputPolicy)) return;
      // Somebody using the stream, for a booth's idle take-over (InputActivity).
      InputActivity::noteIfActivity(type);
@@ -2103,11 +2548,74 @@ index 426b2ad..9b0fd9c 100644
  
      // A message the client stamped (the click → flag probe, the uplink bench)
      // is answered once handled, whatever its type: when it arrived, and, by the
-@@ -3257,6 +3706,30 @@ void DataChannelRelay::stop()
+@@ -2136,6 +2679,29 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
+         return;
+     }
+ 
++    if (type == "enlacelink") {
++        // Enlace: the normal quality or the saver mode, both as the iPad has
++        // them set. No relaunch: the rate, the frames and the picture's
++        // quality move between two frames.
++        if (auto* native = qobject_cast<NativeMediaEngine*>(m_Shim)) {
++            native->setEnlaceLink(msg["fps"].toInt(0), msg["qp"].toInt(0), msg["floor"].toInt(0),
++                                  msg["audio"].toInt(0), msg["still"].toInt(0));
++            // Last: the encoder takes the new quality with the rate.
++            native->setClientBitrate(msg["kbps"].toInt(0));
++            qInfo() << "[DataChannelRelay] Enlace:" << (msg["saver"].toBool(false) ? "saver," : "normal,")
++                    << msg["kbps"].toInt(0) << "kbps," << msg["fps"].toInt(0) << "fps, QP >="
++                    << msg["qp"].toInt(0);
++#ifdef Q_OS_WIN
++            std::lock_guard<std::mutex> lk(m_WindowsMutex);
++            m_EnlaceLink = msg;
++            if (m_WindowStreams)
++                m_WindowStreams->setBudget(native->clientBitrateKbps(), msg["fps"].toInt(0),
++                                           msg["floor"].toInt(0), msg["saver"].toBool(false));
++#endif
++        }
++        return;
++    }
++
+     if (type == "linkstats") {
+         // The receiver's view of the link, twice a second: how much later
+         // frames arrive than at the best of the session (the queue building
+@@ -2215,10 +2781,22 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
+                         << fb.receivedFps << ")";
+             }
+             native->reportLink(fb);
++#ifdef Q_OS_WIN
++            std::shared_ptr<enlace::WindowStreams> streams;
++            {
++                std::lock_guard<std::mutex> lk(m_WindowsMutex);
++                streams = m_WindowStreams;
++            }
++            if (streams) streams->reportLink(fb);
++#endif
+         }
+         return;
+     }
+ 
++    // Enlace: where the pointer was when this button or wheel was used.
++    if (const QJsonValue motion = msg.value(QStringLiteral("motion")); motion.isObject() && m_Shim)
++        onMotion(motion.toObject(), true);
++
+     if (type == "keydown" || type == "keyup") {
+         bool down = (type == "keydown");
+         InputMsg::sendKey(*m_Shim, msg, down);
+@@ -2248,6 +2826,8 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
+         bool down = (type == "mousedown");
+         int button = msg["button"].toInt(1);
+         m_Shim->sendMouseButton(down, button, msg["hold"].toBool(false));
++        if (const QJsonValue motion = msg.value(QStringLiteral("motion")); motion.isObject())
++            onMotionButton(motion.toObject());
+     } else if (type == "mousewheel") {
+         short delta = static_cast<short>(msg["delta"].toInt(0));
+         m_Shim->sendMouseScroll(delta);
+@@ -3257,6 +3837,31 @@ void DataChannelRelay::stop()
  
      closeDc(m_InputDc, "input");
      closeDc(m_HidDc, "hid");
 +    closeDc(m_FilesDc, "files");
++    closeDc(m_MotionDc, "motion");
 +#ifdef Q_OS_WIN
 +    closeDc(m_CameraDc, "camera");
 +    {
@@ -2135,7 +2643,7 @@ index 426b2ad..9b0fd9c 100644
      // The bench's Ultra stream: its channel closed first, so a send blocked on
      // it returns, then its sender joined. What the queue threw away is the
 diff --git a/backend/src/streaming/DataChannelRelay.h b/backend/src/streaming/DataChannelRelay.h
-index ebd81e0..b956d41 100644
+index ebd81e0..a0d6984 100644
 --- a/backend/src/streaming/DataChannelRelay.h
 +++ b/backend/src/streaming/DataChannelRelay.h
 @@ -88,6 +88,11 @@ class SctpFlood;
@@ -2150,7 +2658,7 @@ index ebd81e0..b956d41 100644
  class DataChannelRelay : public RelayBase
  {
      Q_OBJECT
-@@ -243,6 +248,13 @@ private:
+@@ -243,6 +248,20 @@ private:
      // @p recvUs: the host's steady clock (µs) when the message came off the
      // channel; 0 for "now". Echoed to the client for a stamped message.
      void onInputMessage(const std::string& message, int64_t recvUs = 0);
@@ -2161,10 +2669,17 @@ index ebd81e0..b956d41 100644
 +    static constexpr int kCameraChannelId = 7;
 +    /// Enlace: the windows mode, messages to and from EnlacePC (Windows).
 +    static constexpr int kWindowsChannelId = 8;
++    /// Enlace: where the pointer is, newest only — nothing is sent again, so a
++    /// lost packet never holds back the ones after it.
++    static constexpr int kMotionChannelId = 9;
++    /// The pointer's place, from the motion channel or along a button. See
++    /// the motion channel in createDataChannels. Under m_InputMutex.
++    void onMotion(const QJsonObject& m, bool withButton);
++    void onMotionButton(const QJsonObject& m);
      // The reply to an input message that carried a `stamp` (T7 of the radios
      // plan): when it arrived and when its handling ended, on the host's
      // steady clock, so the client can split a click into its way up and the rest.
-@@ -572,6 +584,25 @@ private:
+@@ -572,6 +591,39 @@ private:
      // machine). Written once on the main thread before the relay moves to its
      // dedicated thread, read from relay/libdatachannel threads afterwards.
      bool m_ClipboardEnabled = false;
@@ -2172,6 +2687,20 @@ index ebd81e0..b956d41 100644
 +    /// Guards m_ClipboardFiles: the files channel's thread, or the input path.
 +    std::mutex m_ClipboardFilesMutex;
 +    std::shared_ptr<rtc::DataChannel> m_FilesDc;
++    std::shared_ptr<rtc::DataChannel> m_MotionDc;
++    // Enlace's pointer (onMotion), under m_InputMutex: the client's run and
++    // last place seen, what was already moved, the buttons handled so far, and
++    // the newest place waiting for a button that is still on its way.
++    double m_MotionRun = -1;
++    double m_MotionSeq = -1;
++    double m_MotionX = 0;
++    double m_MotionY = 0;
++    double m_MotionButtons = 0;
++    QJsonObject m_MotionWaiting;
++    int64_t m_MotionWaitUs = 0;
++    /// Enlace's last enlacelink, for the windows opened after it: kbps, fps,
++    /// floor, saver. Under m_WindowsMutex.
++    QJsonObject m_EnlaceLink;
 +    /// The iPad's camera (Windows): its channel, and the writer into OBS's
 +    /// virtual camera, made at the first picture. m_CameraMutex guards m_Camera.
 +#ifdef Q_OS_WIN
@@ -2596,10 +3125,10 @@ index 0000000..bc1ef51
 +#endif // _WIN32
 diff --git a/backend/src/streaming/EnlaceWindowStreams.h b/backend/src/streaming/EnlaceWindowStreams.h
 new file mode 100644
-index 0000000..30649a4
+index 0000000..04bcf60
 --- /dev/null
 +++ b/backend/src/streaming/EnlaceWindowStreams.h
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,473 @@
 +/*
 + * Enlace: one video per window in the "windows" mode.
 + *
@@ -2697,11 +3226,48 @@ index 0000000..30649a4
 +        }
 +    }
 +
++    /// The iPad's budget (`enlacelink`): the rate shared among the windows,
++    /// no more than @p fps (0 for none), the link's floor. With @p share the
++    /// windows together keep under the total.
++    void setBudget(int totalKbps, int fps, int floorKbps, bool share)
++    {
++        post([this, totalKbps, fps, floorKbps, share] {
++            if (totalKbps > 0) m_TotalKbps = totalKbps;
++            m_Fps = fps > 0 ? fps : 0;
++            m_FloorKbps = floorKbps > 0 ? floorKbps : 0;
++            m_Share = share;
++            apply();
++        });
++    }
++
++    /// What the receiver said of the link: it is the windows' too, and each
++    /// one's rate governor reads it.
++    void reportLink(const mw::native::LinkFeedback& fb)
++    {
++        std::lock_guard<std::mutex> lk(m_Mutex);
++        for (auto& [id, s] : m_Streams)
++            if (s->session) s->session->reportLink(fb);
++    }
++
 +    /// A line from the iPad: true when it was this module's (not EnlacePC's).
 +    bool fromIpad(const std::string& text)
 +    {
-+        if (text.find("\"keyframe\"") == std::string::npos) return false;
++        const bool show = text.find("\"show\"") != std::string::npos;
++        if (!show && text.find("\"keyframe\"") == std::string::npos) return false;
 +        const QJsonObject m = QJsonDocument::fromJson(QByteArray::fromStdString(text)).object();
++        if (show && m.value(QStringLiteral("op")).toString() == QStringLiteral("show")) {
++            // Not on the iPad's screen: nothing of it is sent until it is.
++            const uint64_t id = static_cast<uint64_t>(m.value(QStringLiteral("id")).toDouble());
++            const bool visible = m.value(QStringLiteral("visible")).toBool(true);
++            std::lock_guard<std::mutex> lk(m_Mutex);
++            const auto it = m_Streams.find(id);
++            if (it != m_Streams.end()) {
++                it->second->hidden = !visible;
++                it->second->needKey = true;
++                if (visible && it->second->session) it->second->session->requestKeyframe();
++            }
++            return false; // EnlacePC wants it too
++        }
 +        if (m.value(QStringLiteral("op")).toString() != QStringLiteral("keyframe")) return false;
 +        const uint64_t id = static_cast<uint64_t>(m.value(QStringLiteral("id")).toDouble());
 +        std::lock_guard<std::mutex> lk(m_Mutex);
@@ -2743,16 +3309,21 @@ index 0000000..30649a4
 +        std::atomic<uint32_t> frameId{0};
 +        std::atomic<bool> needKey{true};
 +        std::atomic<bool> live{true};
++        /// The iPad does not show it.
++        std::atomic<bool> hidden{false};
++        double area = 0; ///< of a 4K picture
 +        int64_t keyAskedMs = 0;
 +    };
 +
 +    /// GeForce cards take eight encoder sessions; the display's is one.
 +    static constexpr int kMaxStreams = 6;
 +    /// Bytes waiting on a window's channel past which a frame is not queued.
-+    static constexpr size_t kMaxBacklog = 3u << 20;
++    static constexpr size_t kMaxBacklog = 1u << 20;
 +    /// The still-screen floor of a window's session: a window that does not
 +    /// change costs a few small frames a second.
 +    static constexpr int kWindowFloorFps = 10;
++    /// The same while the iPad saves data.
++    static constexpr int kSaverFloorFps = 4;
 +
 +    static int64_t nowMs()
 +    {
@@ -2853,9 +3424,8 @@ index 0000000..30649a4
 +        // Rate: the setting shared by area, never under 4 Mb/s for a window
 +        // (text at Retina needs it), never over the setting itself.
 +        const double area = static_cast<double>(width) * height / (3840.0 * 2160.0);
-+        int kbps = static_cast<int>(m_TotalKbps * area * 1.5);
-+        if (kbps < 4000) kbps = 4000;
-+        if (kbps > m_TotalKbps) kbps = m_TotalKbps;
++        s->area = area;
++        const int kbps = rate(area);
 +        std::weak_ptr<Stream> weak = s;
 +        std::string error;
 +        s->session = m_Factory(
@@ -2870,12 +3440,12 @@ index 0000000..30649a4
 +            fail(id, error.empty() ? "no se pudo capturar la ventana" : error);
 +            return;
 +        }
-+        s->session->setFrameFloorFps(kWindowFloorFps);
 +        s->session->requestKeyframe();
 +        {
 +            std::lock_guard<std::mutex> lk(m_Mutex);
 +            m_Streams[id] = s;
 +        }
++        apply();
 +        const mw::native::SessionInfo& info = s->session->info();
 +        qInfo() << "[Windows] window" << id << "streams on channel" << s->channel << "at"
 +                << info.width << "x" << info.height << "," << kbps << "kbps";
@@ -2885,6 +3455,32 @@ index 0000000..30649a4
 +                        {QStringLiteral("channel"), s->channel},
 +                        {QStringLiteral("w"), info.width},
 +                        {QStringLiteral("h"), info.height}});
++    }
++
++    /// A window's share of the total, by its area.
++    int rate(double area) const
++    {
++        int kbps = static_cast<int>(m_TotalKbps * area * 1.5);
++        if (kbps < 4000) kbps = 4000;
++        return kbps > m_TotalKbps ? m_TotalKbps : kbps;
++    }
++
++    /// Every stream at the budget as it stands. Worker thread.
++    void apply()
++    {
++        std::lock_guard<std::mutex> lk(m_Mutex);
++        int64_t sum = 0;
++        for (const auto& [id, s] : m_Streams) sum += rate(s->area);
++        for (const auto& [id, s] : m_Streams) {
++            if (!s->session) continue;
++            int kbps = rate(s->area);
++            if (m_Share && sum > m_TotalKbps)
++                kbps = static_cast<int>(static_cast<int64_t>(kbps) * m_TotalKbps / sum);
++            s->session->setClientFpsCap(m_Fps);
++            s->session->setFrameFloorFps(m_Share ? kSaverFloorFps : kWindowFloorFps);
++            s->session->setLinkFloor(m_FloorKbps);
++            s->session->setTargetBitrate(kbps < 1000 ? 1000 : kbps);
++        }
 +    }
 +
 +    void end(uint64_t id, bool tell)
@@ -2899,6 +3495,7 @@ index 0000000..30649a4
 +            m_Streams.erase(it);
 +        }
 +        close(*s);
++        if (m_Share) apply();
 +        qInfo() << "[Windows] window" << id << "stream ended";
 +        if (tell)
 +            say(QJsonObject{{QStringLiteral("type"), QStringLiteral("win")},
@@ -2944,6 +3541,10 @@ index 0000000..30649a4
 +    void send(Stream& s, const mw::native::EncodedFrame& f)
 +    {
 +        if (!s.live || !f.data || f.size == 0) return;
++        if (s.hidden) {
++            s.needKey = true;
++            return;
++        }
 +        const auto dc = s.dc;
 +        if (!dc || !dc->isOpen()) {
 +            s.needKey = true;
@@ -2978,7 +3579,11 @@ index 0000000..30649a4
 +    Factory m_Factory;
 +    Say m_Say;
 +    Throttle m_Throttle;
-+    const int m_TotalKbps;
++    // Worker thread only (m_TotalKbps set before it starts):
++    int m_TotalKbps;
++    int m_Fps = 0;
++    int m_FloorKbps = 0;
++    bool m_Share = false;
 +
 +    std::mutex m_Mutex;  // m_Streams
 +    std::map<uint64_t, std::shared_ptr<Stream>> m_Streams;
@@ -3189,10 +3794,21 @@ index 0000000..eab6760
 +
 +#endif
 diff --git a/backend/src/streaming/NativeMediaEngine.cpp b/backend/src/streaming/NativeMediaEngine.cpp
-index 0520ab3..50d8b56 100644
+index 0520ab3..2857266 100644
 --- a/backend/src/streaming/NativeMediaEngine.cpp
 +++ b/backend/src/streaming/NativeMediaEngine.cpp
-@@ -343,6 +343,13 @@ void NativeMediaEngine::startCapture(const StartParams& params)
+@@ -16,6 +16,10 @@
+  */
+ 
+ #include "NativeMediaEngine.h"
++
++#include "mw/native/EnlaceTuning.h"
++
++#include <algorithm>
+ #include "common/PrivilegedPlace.h"
+ #include "AudioPathLog.h"
+ #include "FeedInfo.h"
+@@ -343,6 +347,13 @@ void NativeMediaEngine::startCapture(const StartParams& params)
      m_NameLinkDropsKey.store(config.tuning.nameLinkDrops, std::memory_order_release);
      m_AudioSamplesPerFrame.store(config.tuning.audioFrameSamples(), std::memory_order_release);
  
@@ -3206,7 +3822,17 @@ index 0520ab3..50d8b56 100644
      std::string error;
      // Opus packets, 5 ms each (10 or 20 under `audioframe=`), from the
      // engine's audio thread. Emitted as the same signal the GameStream engine
-@@ -1168,9 +1175,61 @@ void NativeMediaEngine::setClientBitrate(int kbps)
+@@ -359,6 +370,9 @@ void NativeMediaEngine::startCapture(const StartParams& params)
+                                              static_cast<qsizetype>(packet.size)));
+         };
+     }
++    // Enlace's own quality is this session's alone: its app asks again.
++    mw::native::enlace::minQp.store(0, std::memory_order_relaxed);
++    mw::native::enlace::audioKbps.store(0, std::memory_order_relaxed);
+     m_Session = mw::native::NativeHost::createSession(
+         config, [this](const mw::native::EncodedFrame& frame) { onEncodedFrame(frame); },
+         std::move(onAudio),
+@@ -1168,9 +1182,78 @@ void NativeMediaEngine::setClientBitrate(int kbps)
      }
      // Nor above the administrator's (settings.json max_allowed_bitrate).
      if (m_BitrateLimitKbps > 0 && kbps > m_BitrateLimitKbps) kbps = m_BitrateLimitKbps;
@@ -3252,6 +3878,23 @@ index 0520ab3..50d8b56 100644
 +        error);
 +}
 +
++void NativeMediaEngine::setEnlaceLink(int fps, int minQp, int floorKbps, int audioKbps,
++                                      int stillFps)
++{
++    if (m_Subscriber) return;
++    // Every one of them crossed the network: bounded here.
++    mw::native::enlace::minQp.store(minQp > 0 ? std::clamp(minQp, 18, 36) : 0,
++                                    std::memory_order_relaxed);
++    mw::native::enlace::audioKbps.store(audioKbps > 0 ? std::clamp(audioKbps, 32, 256) : 0,
++                                        std::memory_order_relaxed);
++    const int cap = fps > 0 ? std::clamp(fps, 15, 240) : 0;
++    m_EnlaceFps.store(cap, std::memory_order_relaxed);
++    if (!m_Session) return;
++    m_Session->setLinkFloor(floorKbps > 0 ? std::clamp(floorKbps, 1000, 50000) : 0);
++    m_Session->setStillFloorFps(std::clamp(stillFps, 0, 240));
++    if (!m_WindowsStreaming.load(std::memory_order_acquire)) m_Session->setClientFpsCap(cap);
++}
++
 +void NativeMediaEngine::setWindowsStreaming(bool on)
 +{
 +    if (m_Subscriber) return;
@@ -3259,7 +3902,7 @@ index 0520ab3..50d8b56 100644
 +    if (!m_Session) return;
 +    // A few frames a second keep the session alive and the cut-out ready
 +    // should a window lose its own stream; the rate goes to the windows.
-+    m_Session->setClientFpsCap(on ? 5 : 0);
++    m_Session->setClientFpsCap(on ? 5 : m_EnlaceFps.load(std::memory_order_relaxed));
 +    const int kbps = m_ClientKbps.load(std::memory_order_relaxed);
 +    m_Session->setTargetBitrate(on ? 3000 : (kbps > 0 ? kbps : 20000));
 +    if (!on) m_Session->requestKeyframe();
@@ -3269,7 +3912,7 @@ index 0520ab3..50d8b56 100644
  {
      // Never on the shared feed: a repair aimed at one guest's loss would be
 diff --git a/backend/src/streaming/NativeMediaEngine.h b/backend/src/streaming/NativeMediaEngine.h
-index 052a560..b600aba 100644
+index 052a560..dd5d258 100644
 --- a/backend/src/streaming/NativeMediaEngine.h
 +++ b/backend/src/streaming/NativeMediaEngine.h
 @@ -33,6 +33,7 @@
@@ -3280,7 +3923,7 @@ index 052a560..b600aba 100644
  
  namespace mw::native {
  class Session;
-@@ -452,6 +453,24 @@ public:
+@@ -452,6 +453,30 @@ public:
      /// bitrate; safe from any thread.
      void setClientBitrate(int kbps);
  
@@ -3299,13 +3942,19 @@ index 052a560..b600aba 100644
 +    /// a trickle (true), or back to what the client asked (false). Safe from
 +    /// any thread.
 +    void setWindowsStreaming(bool on);
++    /// Enlace's `enlacelink`: no more than @p fps (0 for none), never a better
++    /// picture than @p minQp (0 for the engine's), the link free to take the
++    /// rate down to @p floorKbps, audio at @p audioKbps (0 for the engine's).
++    /// A still screen is re-sent @p stillFps times a second at most (0 for no
++    /// limit). The bitrate is setClientBitrate's. Safe from any thread.
++    void setEnlaceLink(int fps, int minQp, int floorKbps, int audioKbps, int stillFps);
 +    /// The client's bitrate as it stands, for sharing among the windows.
 +    int clientBitrateKbps() const { return m_ClientKbps.load(std::memory_order_relaxed); }
 +
      /// A human-readable description of what the session settled on, for the
      /// session log: "NVIDIA GeForce RTX 4070 · NVENC HEVC 4:4:4". Empty until
      /// the session has started.
-@@ -544,6 +563,14 @@ private:
+@@ -544,6 +569,15 @@ private:
  
      std::unique_ptr<mw::native::Session> m_Session;
  
@@ -3316,6 +3965,7 @@ index 052a560..b600aba 100644
 +    std::optional<mw::native::SessionConfig> m_WindowBase;
 +    std::atomic<bool> m_WindowsStreaming{false};
 +    std::atomic<int> m_ClientKbps{0};
++    std::atomic<int> m_EnlaceFps{0};
 +
      /// The session's CaptureHold verdict, kept past the session for the
      /// worker's last word to the server (captureHoldReport).

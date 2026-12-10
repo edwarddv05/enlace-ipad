@@ -4,6 +4,9 @@ import UIKit
 /// Lo que esta pulsado y lo que se le dice al PC. Solo en el hilo principal.
 final class Input {
   var send: (([String: Any]) -> Void)?
+  /// El mouse por su canal rapido, si el PC lo tiene (Session.transmitMotion).
+  var motionReady: (() -> Bool)?
+  var motion: (([String: Any]) -> Void)?
   var hostUsesCommand = false
   /// El host sincroniza el portapapeles.
   var clipboard = false { didSet { if !clipboard { pasteSeen = nil } } }
@@ -28,7 +31,21 @@ final class Input {
   private(set) var caps = false
   private var dx = 0.0, dy = 0.0, wx = 0.0, wy = 0.0
 
+  // El canal rapido no reenvia nada: cada aviso lleva todo lo recorrido (el
+  // siguiente repara los que se pierdan) y cuantos botones fueron antes, para
+  // que un clic que llega tarde caiga donde se hizo.
+  private var run = 0.0, motionSeq = 0, buttonCount = 0
+  private var travelX = 0, travelY = 0
+  private var place: [String: Any]?
+  private var trail: Timer?
+
   func begin() {
+    run = (Date().timeIntervalSince1970 * 1000).rounded()
+    motionSeq = 0
+    buttonCount = 0
+    travelX = 0
+    travelY = 0
+    place = nil
     caps = false
     lockSync()
     state(force: true)
@@ -40,6 +57,8 @@ final class Input {
   func end() {
     beat?.invalidate()
     beat = nil
+    trail?.invalidate()
+    trail = nil
     stopRepeat()
   }
 
@@ -337,22 +356,61 @@ final class Input {
     guard ix != 0 || iy != 0 else { return }
     dx -= ix
     dy -= iy
+    if motionReady?() == true {
+      travelX += Int(ix)
+      travelY += Int(iy)
+      place = nil
+      return moved()
+    }
     emit(["type": "mousemove", "dx": Int(ix), "dy": Int(iy)])
+  }
+
+  private func motionBody() -> [String: Any] {
+    motionSeq += 1
+    return ["e": run, "s": motionSeq, "b": buttonCount, "tx": travelX, "ty": travelY].merging(place ?? [:]) { $1 }
+  }
+
+  /// Avisa del movimiento y lo repite dos veces al detenerse, por si el
+  /// ultimo aviso se perdio.
+  private func moved() {
+    motion?(motionBody())
+    repeatPlace(2)
+  }
+
+  private func repeatPlace(_ times: Int) {
+    trail?.invalidate()
+    guard times > 0 else { return }
+    let t = Timer(timeInterval: 0.06, repeats: false) { [weak self] _ in
+      guard let self, self.motionReady?() == true else { return }
+      self.motion?(self.motionBody())
+      self.repeatPlace(times - 1)
+    }
+    RunLoop.main.add(t, forMode: .common)
+    trail = t
+  }
+
+  /// Un boton o la rueda: con el lugar del puntero en ese momento.
+  private func emitAtPlace(_ o: [String: Any], button: Bool = false) {
+    guard motionReady?() == true else { return emit(o) }
+    if button { buttonCount += 1 }
+    emit(o.merging(["motion": motionBody()]) { $1 })
   }
 
   func move(to p: CGPoint, in s: CGSize) {
     guard s.width > 1, s.height > 1 else { return }
     let w = Int(s.width.rounded()), h = Int(s.height.rounded())
-    emit([
-      "type": "mousemove", "x": min(max(Int(p.x.rounded()), 0), w - 1), "y": min(max(Int(p.y.rounded()), 0), h - 1), "referenceWidth": w,
-      "referenceHeight": h,
-    ])
+    let x = min(max(Int(p.x.rounded()), 0), w - 1), y = min(max(Int(p.y.rounded()), 0), h - 1)
+    if motionReady?() == true {
+      place = ["x": x, "y": y, "w": w, "h": h]
+      return moved()
+    }
+    emit(["type": "mousemove", "x": x, "y": y, "referenceWidth": w, "referenceHeight": h])
   }
 
   func button(_ b: Int, _ down: Bool) {
     guard down != buttons.contains(b) else { return }
     if down { buttons.insert(b) } else { buttons.remove(b) }
-    emit(["type": down ? "mousedown" : "mouseup", "button": b, "hold": false])
+    emitAtPlace(["type": down ? "mousedown" : "mouseup", "button": b, "hold": false], button: true)
   }
 
   func click(_ b: Int) {
@@ -366,8 +424,8 @@ final class Input {
     let ix = wx.rounded(.towardZero), iy = wy.rounded(.towardZero)
     wx -= ix
     wy -= iy
-    if iy != 0 { emit(["type": "mousewheel", "delta": Int(iy)]) }
-    if ix != 0 { emit(["type": "mousehwheel", "delta": Int(ix)]) }
+    if iy != 0 { emitAtPlace(["type": "mousewheel", "delta": Int(iy)]) }
+    if ix != 0 { emitAtPlace(["type": "mousehwheel", "delta": Int(ix)]) }
   }
 
   // MARK: - Latido

@@ -6,7 +6,7 @@ import { useState } from 'react';
 
 import { probe as runProbe } from '../lib/connect';
 import { haptic } from '../lib/motion';
-import { setSettings, type Settings, update, useStore } from '../lib/store';
+import { setSettings, type Saver, type Settings, update, useStore } from '../lib/store';
 
 /** Una opcion de menu nativo con su etiqueta. */
 function Choose<T extends string | number>(props: {
@@ -40,6 +40,7 @@ export default function SettingsScreen() {
   const { settings: v, probe } = useStore();
   const [busy, setBusy] = useState(false);
   const set = (s: Partial<Settings>) => setSettings(s);
+  const save = (s: Partial<Saver>) => set({ saver: { ...v.saver, ...s } });
 
   // Solo a mano: la medicion usa el decodificador del iPad un momento.
   const measure = async () => {
@@ -143,6 +144,65 @@ export default function SettingsScreen() {
               ]}
               onChange={(windowScale) => set({ windowScale })}
             />
+          </Section>
+
+          <Section
+            title="Modo ahorro"
+            footer={
+              <Text>
+                Gasta menos datos y responde mejor en un Wi-Fi malo. Manual: solo desde el menú de la transmisión. Automático: también cuando la red va mal. Siempre: desde que conectas, y entonces puedes bajar además el color y la nitidez.
+              </Text>
+            }>
+            <Choose<Saver['mode']>
+              label="Activación"
+              icon="leaf"
+              value={v.saver.mode}
+              options={[
+                ['manual', 'Manual'],
+                ['auto', 'Automático'],
+                ['always', 'Siempre'],
+              ]}
+              onChange={(mode) => save({ mode })}
+            />
+            <Choose label="Límite de datos" icon="speedometer" value={v.saver.mbps} options={[3, 5, 8, 12, 20].map((n) => [n, `${n} Mbps`] as [number, string])} onChange={(mbps) => save({ mbps })} />
+            <Choose label="Fluidez" icon="film.stack" value={v.saver.fps} options={[20, 30, 45, 60].map((n) => [n, `${n} fps`] as [number, string])} onChange={(fps) => save({ fps })} />
+            <Choose
+              label="Compresión"
+              icon="arrow.down.right.and.arrow.up.left"
+              value={v.saver.qp}
+              options={[
+                [22, 'Baja'],
+                [24, 'Media'],
+                [28, 'Alta'],
+              ]}
+              onChange={(qp) => save({ qp })}
+            />
+            <Choose label="Sonido" icon="speaker.wave.2" value={v.saver.audio} options={[64, 96, 128].map((n) => [n, `${n} kbps`] as [number, string])} onChange={(audio) => save({ audio })} />
+            {v.saver.mode === 'always' ? (
+              <>
+                <Choose<Saver['color']>
+                  label="Color"
+                  icon="paintpalette"
+                  value={v.saver.color}
+                  options={[
+                    ['444', 'El de Video'],
+                    ['420', '4:2:0'],
+                  ]}
+                  onChange={(c) => save({ color: c })}
+                />
+                <Choose
+                  label="Nitidez de ventanas"
+                  icon="rectangle.3.group"
+                  value={v.saver.windowScale}
+                  options={[
+                    [200, 'Retina'],
+                    [150, 'Media'],
+                    [100, 'Ligera'],
+                  ]}
+                  onChange={(windowScale) => save({ windowScale })}
+                />
+              </>
+            ) : null}
           </Section>
 
           <Section title="Mouse y trackpad" footer={<Text>Con la captura, el puntero del iPad desaparece y no se activan las barras de los bordes.</Text>}>

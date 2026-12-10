@@ -11,6 +11,7 @@ import WebRTC
 final class AudioOut: NSObject, RTCAudioDevice {
   private var delegate: RTCAudioDeviceDelegate?
   private var engine: AVAudioEngine?
+  let media = MediaControl()
   private var observers: [NSObjectProtocol] = []
   private let q = DispatchQueue(label: "enlace.audio", qos: .userInitiated)
 
@@ -88,6 +89,10 @@ final class AudioOut: NSObject, RTCAudioDevice {
         // cambian si hace falta la cancelacion de eco.
         let r = (n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
         guard let self, r == .newDeviceAvailable || r == .oldDeviceUnavailable else { return }
+        if r == .oldDeviceUnavailable, let was = n.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription,
+          MediaControl.hasHeadphones(was), !MediaControl.hasHeadphones(AVAudioSession.sharedInstance().currentRoute) {
+          DispatchQueue.main.async { self.media.headphonesGone() }
+        }
         self.q.async {
           guard self.capturing, CACurrentMediaTime() - self.startedAt > 1 else { return }
           self.restart()
@@ -115,6 +120,7 @@ final class AudioOut: NSObject, RTCAudioDevice {
   func startPlayout() -> Bool {
     isPlaying = true
     q.async { self.run() }
+    DispatchQueue.main.async { self.media.begin() }
     return true
   }
 
@@ -228,12 +234,15 @@ final class AudioOut: NSObject, RTCAudioDevice {
       let mix = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)
     else { return false }
     let get = delegate.getPlayoutData
+    let media = media
     let src = AVAudioSourceNode(format: fmt) { silence, time, frames, list in
       var flags = AudioUnitRenderActionFlags()
       let st = get(&flags, time, 0, frames, list)
       if st != noErr {
         for b in UnsafeMutableAudioBufferListPointer(list) { if let p = b.mData { memset(p, 0, Int(b.mDataByteSize)) } }
         silence.pointee = true
+      } else {
+        media.filter(list)
       }
       return noErr
     }

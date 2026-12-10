@@ -13,7 +13,7 @@ import { Ambient, Glass } from '../lib/glass';
 import { appear, haptic, Pulse, rise } from '../lib/motion';
 import { useStore } from '../lib/store';
 import { accent, color, ease, rounded } from '../lib/theme';
-import { connect, disconnect, getWindows, launch, loadApps, open, quit, refreshList, useWindows } from '../lib/windows';
+import { connect, disconnect, getWindows, launch, loadApps, open, quit, refreshList, setSaver, useWindows } from '../lib/windows';
 
 type Tab = 'windows' | 'apps';
 const GAP = 18;
@@ -194,6 +194,18 @@ export default function WindowsScreen() {
       />
       <Stack.Toolbar placement="right">
         <Stack.Toolbar.Button icon="arrow.clockwise" accessibilityLabel="Actualizar" onPress={() => (tab === 'windows' ? refreshList() : loadApps(true))} />
+        <Stack.Toolbar.Button
+          icon={w.hub.saver ? 'leaf.fill' : 'leaf'}
+          accessibilityLabel={w.hub.saver ? 'Desactivar el modo ahorro' : 'Activar el modo ahorro'}
+          tintColor={w.hub.saver ? color.green : undefined}
+          disabled={!ready}
+          onPress={() => {
+            if (!w.hub.saverSupported) return say('Para usar el modo ahorro, actualiza MoonlightWeb en el PC.');
+            haptic.select();
+            setSaver(!w.hub.saver);
+            say(w.hub.saver ? 'Modo ahorro desactivado' : 'Modo ahorro activado');
+          }}
+        />
         <Stack.Toolbar.Button
           icon="power"
           accessibilityLabel="Terminar el modo ventanas"

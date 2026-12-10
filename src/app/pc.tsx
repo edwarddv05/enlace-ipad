@@ -19,6 +19,7 @@ import { Alert, Platform } from 'react-native';
 import Enlace, { type Transmission } from '../../modules/enlace';
 import { errorText, withCertificate } from '../lib/connect';
 import { haptic } from '../lib/motion';
+import { Pair } from '../lib/pair';
 import { get, removePc, savePc } from '../lib/store';
 import { forgetCanvas } from '../lib/windows';
 
@@ -27,11 +28,17 @@ const clean = (u: string) => {
   return t && !t.includes('://') ? 'https://' + t : t;
 };
 
+/** Un PC nuevo se enlaza con el flujo propio; uno guardado se edita en el formulario. */
+export default function PcScreen() {
+  const { id } = useLocalSearchParams<{ id?: string }>();
+  return get().pcs.some((p) => p.id === id) ? <PcForm /> : <Pair />;
+}
+
 /**
- * Emparejar o editar un PC. Todo es un borrador local: al PC solo se le
- * pregunta al pulsar Guardar, y solo si cambio algo que lo necesita.
+ * Editar un PC. Todo es un borrador local: al PC solo se le pregunta al
+ * pulsar Guardar, y solo si cambio algo que lo necesita.
  */
-export default function PcForm() {
+function PcForm() {
   const params = useLocalSearchParams<{ id?: string; pin?: string }>();
   const pc = get().pcs.find((p) => p.id === params.id);
   const [name, setName] = useState(pc?.name ?? '');

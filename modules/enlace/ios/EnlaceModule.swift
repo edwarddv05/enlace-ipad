@@ -1,6 +1,16 @@
 import ExpoModulesCore
 import UIKit
 
+struct SaverRecord: Record {
+  @Field var mode: String = "auto"
+  @Field var kbps: Int = 8000
+  @Field var fps: Int = 30
+  @Field var qp: Int = 24
+  @Field var audioKbps: Int = 96
+
+  var options: SaverOptions { SaverOptions(mode: mode, kbps: max(1000, kbps), fps: max(15, fps), qp: qp, audioKbps: audioKbps) }
+}
+
 struct StartOptions: Record {
   @Field var url: String = ""
   @Field var hostId: String = ""
@@ -16,6 +26,7 @@ struct StartOptions: Record {
   @Field var sensitivity: Double = 1
   @Field var naturalScroll: Bool = true
   @Field var stats: Bool = false
+  @Field var saver: SaverRecord = SaverRecord()
 }
 
 struct WindowsStartOptions: Record {
@@ -29,6 +40,7 @@ struct WindowsStartOptions: Record {
   @Field var tcpOnly: Bool = false
   @Field var chroma444: Bool = false
   @Field var scale: Int = 200
+  @Field var saver: SaverRecord = SaverRecord()
   @Field var sensitivity: Double = 1
   @Field var naturalScroll: Bool = true
 }
@@ -56,7 +68,7 @@ public class EnlaceModule: Module {
       try WindowsHub.shared.connect(WindowsOptions(
         url: o.url, hostId: o.hostId, host: o.host, hostOs: o.hostOs, appId: o.appId, fps: o.fps, kbps: o.kbps,
         tcpOnly: o.tcpOnly, chroma444: o.chroma444, scale: max(100, min(o.scale, 300)), naturalScroll: o.naturalScroll,
-        sensitivity: o.sensitivity))
+        sensitivity: o.sensitivity, saver: o.saver.options))
     }.runOnQueue(.main)
 
     AsyncFunction("windowsDisconnect") { WindowsHub.shared.disconnect() }.runOnQueue(.main)
@@ -65,6 +77,8 @@ public class EnlaceModule: Module {
       let h = WindowsHub.shared
       return ["state": h.state, "message": h.message, "host": h.options?.host ?? "", "url": h.options?.url ?? ""]
     }.runOnQueue(.main)
+
+    AsyncFunction("windowsSaver") { (on: Bool) in WindowsHub.shared.setSaver(on) }.runOnQueue(.main)
 
     AsyncFunction("windowsList") { (thumbs: Bool) in WindowsHub.shared.list(thumbs: thumbs) }.runOnQueue(.main)
 
@@ -129,7 +143,7 @@ public class EnlaceModule: Module {
       let c = StreamConfig(
         host: o.host, hostOs: o.hostOs, hostId: o.hostId, appId: o.appId, quitDesktopOnExit: o.quitDesktopOnExit,
         width: Int(max(n.width, n.height)), height: Int(min(n.width, n.height)), fps: fps,
-        kbps: o.kbps, chroma444: o.chroma444, tcpOnly: o.tcpOnly)
+        kbps: o.kbps, chroma444: o.chroma444, tcpOnly: o.tcpOnly, saver: o.saver.options)
       let vc = StreamViewController(
         session: StreamSession(api: api, config: c, renderer: renderer), renderer: renderer,
         options: StreamOptions(capture: o.capture, sensitivity: o.sensitivity, naturalScroll: o.naturalScroll, stats: o.stats))

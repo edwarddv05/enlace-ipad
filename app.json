@@ -27,6 +27,25 @@
     "plugins": [
       "expo-router",
       "expo-status-bar",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/launch-light.png",
+          "resizeMode": "cover",
+          "backgroundColor": "#eef0f6",
+          "dark": {
+            "image": "./assets/launch-dark.png",
+            "backgroundColor": "#07080f"
+          }
+        }
+      ],
+      [
+        "./plugins/withAuroraLaunch",
+        {
+          "light": "./assets/launch-light.png",
+          "dark": "./assets/launch-dark.png"
+        }
+      ],
       "./plugins/withPcWindows",
       [
         "expo-build-properties",

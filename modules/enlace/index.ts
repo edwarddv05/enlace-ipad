@@ -7,6 +7,8 @@ export type End = {
   message: string;
 };
 export type Probe = { ok: boolean; contrast: number; format: string; hardware: boolean; error: string };
+/** El modo ahorro: lo que gasta como mucho mientras esta activo. */
+export type SaverOptions = { mode: 'manual' | 'auto' | 'always'; kbps: number; fps: number; qp: number; audioKbps: number };
 export type StartOptions = {
   url: string;
   hostId: string;
@@ -23,6 +25,7 @@ export type StartOptions = {
   sensitivity: number;
   naturalScroll: boolean;
   stats: boolean;
+  saver: SaverOptions;
 };
 
 export type WindowsOptions = {
@@ -37,6 +40,7 @@ export type WindowsOptions = {
   chroma444: boolean;
   /** Pixeles del PC por punto del iPad, en %. 200 = nitido. */
   scale: number;
+  saver: SaverOptions;
   sensitivity: number;
   naturalScroll: boolean;
 };
@@ -48,6 +52,9 @@ export type WindowsState = {
   open?: number[];
   url?: string;
   host?: string;
+  /** El modo ahorro esta activo, y el PC lo admite. */
+  saver?: boolean;
+  saverSupported?: boolean;
 };
 /** Una ventana del PC tal como la cuenta EnlacePC. */
 export type PcWindow = {
@@ -81,6 +88,7 @@ declare class Native extends NativeModule<Events> {
   windowsConnect(options: WindowsOptions): Promise<void>;
   windowsDisconnect(): Promise<void>;
   windowsState(): Promise<WindowsState>;
+  windowsSaver(on: boolean): Promise<void>;
   windowsList(thumbs: boolean): Promise<void>;
   windowsApps(): Promise<void>;
   windowsLaunch(path: string): Promise<void>;

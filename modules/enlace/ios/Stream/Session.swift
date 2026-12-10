@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Network
 import QuartzCore
 import Security
 import UIKit
@@ -20,6 +21,7 @@ struct StreamConfig {
   /// Modo ventanas: la pantalla virtual es un lienzo con las ventanas que abre
   /// el iPad, y los monitores del PC siguen encendidos.
   var windows = false
+  var saver = SaverOptions()
 }
 
 /// Quien recibe los cuadros decodificados: la pantalla completa o el lienzo.
@@ -52,6 +54,23 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   var onEnd: ((String, String) -> Void)?
   /// Lo que llega por el canal de ventanas (id 8).
   var onWindows: (([String: Any]) -> Void)?
+  /// El modo ahorro se encendio o apago, y si fue por la red (no por el menu).
+  var onSaver: ((_ on: Bool, _ byNetwork: Bool) -> Void)?
+  private(set) var saving = false
+  /// El PC sabe cambiar de calidad en marcha (enlacecaps).
+  private(set) var saverSupported = false
+  /// Lo elegido en el menu: manda sobre lo automatico hasta el final.
+  private var saverChoice: Bool?
+  private var saverWatch = SaverWatch()
+  private var lowData = false
+  private var pathMonitor: NWPathMonitor?
+  private var openedMs = 0.0
+  /// Cuadros perdidos de los videos de las ventanas, desde el ultimo aviso.
+  private var windowsLost = 0
+  /// Donde esta el mouse (id 9, negociado): sin orden y sin reenviar nada, asi
+  /// un paquete perdido no frena a los siguientes. Solo si el PC lo anuncia.
+  private var motionCh: RTCDataChannel?
+  private var motionAnnounced = false
   private var quitDesktop = false
   private(set) var stats = StreamStats()
   private(set) var open = false
@@ -110,6 +129,7 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   private var bytes = 0
   private var lastFrameMs = 0.0
   private var dropsSeen = 0
+  private var lostTold = 0
   private var pipKeyAskedMs = 0.0
 
   init(api: Api, config: StreamConfig, renderer: FrameSink) {
@@ -245,6 +265,7 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   private func makePeer() {
     guard pc == nil else { return }
     let a = AudioOut()
+    a.media.press = { [weak self] in self?.pressPlayPause() ?? false }
     let f = RTCPeerConnectionFactory(encoderFactory: RTCDefaultVideoEncoderFactory(), decoderFactory: RTCDefaultVideoDecoderFactory(), audioDevice: a)
     let c = RTCConfiguration()
     c.iceServers = iceServers
@@ -279,6 +300,11 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     wc.isNegotiated = true
     wc.channelId = 8
     wc.isOrdered = true
+    let mc = RTCDataChannelConfiguration()
+    mc.isNegotiated = true
+    mc.channelId = 9
+    mc.isOrdered = false
+    mc.maxRetransmits = 0
     audio = a
     factory = f
     pc = p
@@ -286,6 +312,7 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     inputCh = p.dataChannel(forLabel: "input", configuration: i)
     filesCh = p.dataChannel(forLabel: "files", configuration: fc)
     cameraCh = p.dataChannel(forLabel: "camera", configuration: cc)
+    motionCh = p.dataChannel(forLabel: "motion", configuration: mc)
     if config.windows { windowsCh = p.dataChannel(forLabel: "windows", configuration: wc) }
     videoCh?.delegate = self
     inputCh?.delegate = self
@@ -413,6 +440,9 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     inputCh = nil
     filesCh = nil
     filesChannelAnnounced = false
+    motionCh = nil
+    motionAnnounced = false
+    saverSupported = false
     cameraCh?.delegate = nil
     cameraCh = nil
     windowsCh?.delegate = nil
@@ -422,6 +452,7 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     pc = nil
     micTrack = nil
     factory = nil
+    audio?.media.end()
     audio = nil
     remoteSet = false
     iceConnected = false
@@ -439,6 +470,8 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     open = false
     timers.forEach { $0.invalidate() }
     timers = []
+    pathMonitor?.cancel()
+    pathMonitor = nil
     renderer.stop()
     let api = api, host = config.host, slot = slot
     closePeer()
@@ -476,6 +509,84 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
 
   /// false = el canal de entrada no esta abierto o no admite mas datos.
   func transmit(_ o: [String: Any]) -> Bool { transmit(o, on: inputCh) }
+
+  /// El PC tiene el canal rapido del mouse y esta abierto.
+  var motionReady: Bool { motionAnnounced && motionCh?.readyState == .open }
+
+  /// Donde esta el mouse. Con avisos esperando salir se salta: el siguiente
+  /// lleva lo mismo y mas.
+  func transmitMotion(_ o: [String: Any]) {
+    guard let c = motionCh, c.bufferedAmount < 2048 else { return }
+    _ = transmit(o, on: c)
+  }
+
+  // MARK: - Modo ahorro
+
+  /// Desde el menu.
+  func setSaver(_ on: Bool) {
+    saverChoice = on
+    refreshSaver(byNetwork: false)
+  }
+
+  private func refreshSaver(byNetwork: Bool) {
+    let want = saverChoice ?? (config.saver.mode == "always" || (config.saver.mode == "auto" && (lowData || saverWatch.on)))
+    let on = want && saverSupported
+    guard open, on != saving else { return }
+    saving = on
+    applyLink()
+    onSaver?(on, byNetwork)
+  }
+
+  /// La calidad de ahora: la normal o la del modo ahorro. El PC la cambia
+  /// entre dos cuadros, sin reconectar.
+  private func applyLink() {
+    guard open, saverSupported else { return }
+    let s = config.saver
+    let fps = saving ? min(s.fps, config.fps) : config.fps
+    send([
+      "type": "enlacelink", "saver": saving, "kbps": saving ? min(s.kbps, config.kbps) : config.kbps, "fps": saving ? fps : 0,
+      "qp": saving ? s.qp : 21, "floor": 1500, "audio": saving ? s.audioKbps : 0, "still": saving ? 4 : 10,
+    ])
+    send(["type": "framefloor", "fps": fps])
+  }
+
+  /// Hilo principal: un video de ventana perdio cuadros.
+  func windowLost(_ n: Int) { windowsLost += n }
+
+  /// iPadOS avisa si la red tiene puesto «Modo de datos reducidos».
+  private func watchLowData() {
+    guard pathMonitor == nil else { return }
+    let m = NWPathMonitor()
+    m.pathUpdateHandler = { [weak self] p in
+      let low = p.isConstrained
+      DispatchQueue.main.async {
+        guard let self, !self.ended, self.lowData != low else { return }
+        self.lowData = low
+        self.refreshSaver(byNetwork: true)
+      }
+    }
+    m.start(queue: DispatchQueue(label: "enlace.path"))
+    pathMonitor = m
+  }
+
+  /// Cada medio segundo: ¿va mal la red? Hilo principal.
+  private func judgeLink(rise: Int, lost: Int) {
+    let now = Self.nowMs()
+    guard saverSupported, now - openedMs > 5000 else { return }
+    let waiting = pings.values.min().map { now - $0 } ?? 0
+    saverWatch.tick(bad: rise >= 60 || lost > 0 || stats.rttMs > 250 || waiting > 1000, nowMs: now)
+    refreshSaver(byNetwork: true)
+  }
+
+  /// La tecla multimedia Reproducir/Pausa (VK_MEDIA_PLAY_PAUSE).
+  private func pressPlayPause() -> Bool {
+    let key: [String: Any] = [
+      "keyCode": 0xb3, "code": "MediaPlayPause", "key": "MediaPlayPause", "char": NSNull(), "nonUs": false, "dead": false, "hold": false,
+      "gaming": false, "altGraph": false, "ctrlKey": false, "shiftKey": false, "altKey": false, "metaKey": false,
+    ]
+    guard transmit(key.merging(["type": "keydown"]) { $1 }) else { return false }
+    return transmit(key.merging(["type": "keyup"]) { $1 })
+  }
 
   /// Los archivos del portapapeles: por su canal si el PC lo tiene.
   func transmitFile(_ o: [String: Any]) -> Bool {
@@ -579,7 +690,12 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
         self.gate.broken()
       }
     }
-    if !on { requestKey() }
+    if !on {
+      // Los pings sin respuesta de mientras no dicen nada de la red.
+      pings = [:]
+      saverWatch.forget()
+      requestKey()
+    }
   }
 
   private func askKeyIfNeeded() {
@@ -589,14 +705,15 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
   private func opened() {
     guard !open, !ended, videoCh?.readyState == .open, inputCh?.readyState == .open else { return }
     open = true
+    openedMs = Self.nowMs()
     ws?.cancel(with: .normalClosure, reason: nil)
     ws = nil
     // En el modo ventanas se ve el puntero del iPad: el del PC no se dibuja.
     send(["type": "cursormode", "composite": !config.windows, "cursorPx": 0])
     // Los fps elegidos son constantes: sin esto el host de MoonlightWeb solo
     // manda un cuadro cuando algo cambia en pantalla (30-45 fps con un video o
-    // el escritorio quieto). Con la pantalla quieta los cuadros repetidos son
-    // diminutos. Apollo hace lo mismo con su minimum_fps_target.
+    // el escritorio quieto). Tras dos segundos sin cambios el PC los reduce
+    // (applyLink). Apollo hace lo mismo con su minimum_fps_target.
     send(["type": "framefloor", "fps": config.fps])
     send(["type": "requestidr"])
     func every(_ s: Double, _ f: @escaping () -> Void) {
@@ -610,7 +727,11 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       self?.refreshPath()
     }
     ping()
+    if config.saver.mode == "auto" { watchLowData() }
     onOpen?()
+    // El PC pudo anunciarse antes de que abriera el canal del video.
+    applyLink()
+    refreshSaver(byNetwork: false)
   }
 
   private var beats = 0
@@ -622,6 +743,10 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       let now = Self.nowMs()
       let r = self.meter.close(nowMs: now)
       let lost = self.gate.lost + self.assembler.dropped
+      // El PC quiere los perdidos desde el ultimo aviso, no el total: con el
+      // total, tras la primera perdida creia que la red seguia mal.
+      let newLost = max(0, lost - self.lostTold)
+      self.lostTold = lost
       let b = self.bytes
       if second { self.bytes = 0 }
       let size = self.decoder.size, c = self.decoder.chroma
@@ -630,7 +755,10 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
       self.askKeyIfNeeded()
       DispatchQueue.main.async {
         guard self.open else { return }
-        self.send(["type": "linkstats", "owdRiseMs": r.rise, "gaps": lost, "fps": r.fps, "late": 0])
+        let gaps = newLost + self.windowsLost
+        self.windowsLost = 0
+        self.send(["type": "linkstats", "owdRiseMs": r.rise, "gaps": gaps, "fps": r.fps, "late": 0])
+        self.judgeLink(rise: r.rise, lost: gaps)
         self.stats.fps = r.fps
         self.stats.lost = lost
         if second { self.stats.mbps = Double(b) * 8 / 1e6 }
@@ -659,6 +787,12 @@ final class StreamSession: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDe
     case "revoked": finish("revoked", "El PC retiro el acceso a este iPad.")
     case "session-ended", "host-ended": finish("host-ended", "El PC cerro la sesion.")
     case "host-lost": finish("lost", "El PC dejo de responder.")
+    case "enlacecaps":
+      motionAnnounced = (m["motion"] as? Int) == 9
+      saverSupported = m["link"] as? Bool == true
+      applyLink()
+      refreshSaver(byNetwork: false)
+      onMessage?(m)
     case "clipboardcaps":
       filesChannelAnnounced = (m["filesChannel"] as? Int) == 6
       onMessage?(m)

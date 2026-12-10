@@ -62,6 +62,8 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     modalTransitionStyle = .crossDissolve
     input.hostUsesCommand = session.config.hostOs == "macos"
     input.send = { [weak session] in session?.send($0) }
+    input.motionReady = { [weak session] in session?.motionReady ?? false }
+    input.motion = { [weak session] in session?.transmitMotion($0) }
   }
 
   required init?(coder: NSCoder) { fatalError() }
@@ -135,6 +137,12 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     session.onState = { [weak self] in self?.status.show($0) }
     session.onOpen = { [weak self] in self?.opened() }
     session.onMessage = { [weak self] in self?.hostSaid($0) }
+    session.onSaver = { [weak self] on, byNetwork in
+      guard let self, !self.closed else { return }
+      self.hud.saver = on
+      self.updateStats()
+      if byNetwork { self.say(on ? "Modo ahorro activado: la red va justa." : "La red ya va bien: modo ahorro desactivado.") }
+    }
     session.onEnd = { [weak self] in self?.close($0, $1) }
   }
 
@@ -223,7 +231,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
   private func updateStats() {
     let s = session.stats
     statsLabel.text =
-      "\(s.width)×\(s.height)  \(s.chroma444 ? "4:4:4" : "4:2:0")  \(s.fps) fps  \(String(format: "%.1f", s.mbps)) Mbps  \(s.rttMs) ms\(s.path.isEmpty ? "" : " " + s.path)  perdidos \(s.lost)"
+      "\(s.width)×\(s.height)  \(s.chroma444 ? "4:4:4" : "4:2:0")  \(s.fps) fps  \(String(format: "%.1f", s.mbps)) Mbps  \(s.rttMs) ms\(s.path.isEmpty ? "" : " " + s.path)  perdidos \(s.lost)\(session.saving ? "  ahorro" : "")"
     if !statsLabel.isHidden { view.setNeedsLayout() }
   }
 
@@ -315,6 +323,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
       updateStats()
       view.setNeedsLayout()
     case .secure: input.secureAttention()
+    case .saver: toggleSaver()
     case .mic: toggleMic()
     case .camera: toggleCamera()
     case .paste:
@@ -375,6 +384,13 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
       self.hud.camera = true
       self.say("Abriendo la cámara…")
     }
+  }
+
+  private func toggleSaver() {
+    guard session.open else { return }
+    guard session.saverSupported else { return say("Para usar el modo ahorro, actualiza MoonlightWeb en el PC.") }
+    session.setSaver(!session.saving)
+    say(session.saving ? "Modo ahorro activado." : "Modo ahorro desactivado.")
   }
 
   // MARK: - Microfono
@@ -855,35 +871,105 @@ final class PaddedLabel: UILabel {
   }
 }
 
-/// Conectando: estado y una salida.
-final class StatusView: UIView {
-  var onCancel: (() -> Void)?
-  private let label = UILabel()
-  private let spin = UIActivityIndicatorView(style: .large)
-  private lazy var button = UIButton(configuration: .gray(), primaryAction: UIAction(title: "Cancelar") { [weak self] _ in self?.onCancel?() })
+/// La aurora de Enlace: tres luces de color sobre casi negro, como en el inicio.
+final class AuroraView: UIView {
+  private let base = CAGradientLayer()
+  private let glows: [(CAGradientLayer, CGPoint, CGFloat)] = [
+    (CAGradientLayer(), CGPoint(x: 0.05, y: 0), 620),
+    (CAGradientLayer(), CGPoint(x: 0.95, y: 0.05), 560),
+    (CAGradientLayer(), CGPoint(x: 0.7, y: 1), 600),
+  ]
 
   override init(frame: CGRect) {
     super.init(frame: frame)
-    label.font = .preferredFont(forTextStyle: .body)
-    label.textColor = .secondaryLabel
+    isUserInteractionEnabled = false
+    base.colors = [UIColor(red: 0.043, green: 0.047, blue: 0.078, alpha: 1).cgColor, UIColor(red: 0.02, green: 0.02, blue: 0.027, alpha: 1).cgColor]
+    layer.addSublayer(base)
+    let colors: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [(94, 92, 230, 0.55), (10, 132, 255, 0.45), (48, 176, 199, 0.32)]
+    for (i, g) in glows.enumerated() {
+      let (r, gr, b, a) = colors[i]
+      let c = UIColor(red: r / 255, green: gr / 255, blue: b / 255, alpha: 1)
+      g.0.type = .radial
+      g.0.colors = [c.withAlphaComponent(a).cgColor, c.withAlphaComponent(0).cgColor]
+      g.0.startPoint = CGPoint(x: 0.5, y: 0.5)
+      g.0.endPoint = CGPoint(x: 1, y: 1)
+      layer.addSublayer(g.0)
+    }
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    base.frame = bounds
+    for (g, p, r) in glows {
+      g.frame = CGRect(x: p.x * bounds.width - r, y: p.y * bounds.height - r, width: 2 * r, height: 2 * r)
+    }
+    CATransaction.commit()
+  }
+}
+
+/// SF redondeada, la letra de los nombres en Enlace.
+func roundedFont(_ style: UIFont.TextStyle, _ weight: UIFont.Weight) -> UIFont {
+  let size = UIFont.preferredFont(forTextStyle: style).pointSize
+  let f = UIFont.systemFont(ofSize: size, weight: weight)
+  return UIFontMetrics(forTextStyle: style).scaledFont(for: f.fontDescriptor.withDesign(.rounded).map { UIFont(descriptor: $0, size: size) } ?? f)
+}
+
+/// Conectando: la aurora, el estado y una salida.
+final class StatusView: UIView {
+  var onCancel: (() -> Void)?
+  private let aurora = AuroraView()
+  private let label = UILabel()
+  private let spin = UIActivityIndicatorView(style: .large)
+  private lazy var button: UIButton = {
+    var c: UIButton.Configuration
+    if #available(iOS 26.0, *) { c = .glass() } else { c = .gray() }
+    c.title = "Cancelar"
+    c.cornerStyle = .capsule
+    c.baseForegroundColor = .white
+    c.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 30, bottom: 12, trailing: 30)
+    let b = UIButton(configuration: c, primaryAction: UIAction { [weak self] _ in self?.onCancel?() })
+    b.isPointerInteractionEnabled = true
+    return b
+  }()
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    aurora.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    addSubview(aurora)
+    spin.color = .white
+    label.font = roundedFont(.title2, .semibold)
+    label.adjustsFontForContentSizeCategory = true
+    label.textColor = .white
     label.textAlignment = .center
     label.numberOfLines = 0
-    let s = UIStackView(arrangedSubviews: [spin, label, button])
+    let s = UIStackView(arrangedSubviews: [spin, label])
     s.axis = .vertical
     s.alignment = .center
-    s.spacing = 20
+    s.spacing = 18
     s.translatesAutoresizingMaskIntoConstraints = false
+    button.translatesAutoresizingMaskIntoConstraints = false
     addSubview(s)
+    addSubview(button)
     NSLayoutConstraint.activate([
       s.centerXAnchor.constraint(equalTo: centerXAnchor), s.centerYAnchor.constraint(equalTo: centerYAnchor),
       s.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -64),
+      button.centerXAnchor.constraint(equalTo: centerXAnchor),
+      button.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -40),
     ])
     spin.startAnimating()
   }
   required init?(coder: NSCoder) { fatalError() }
 
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    aurora.frame = bounds
+  }
+
   func show(_ t: String) {
-    label.text = t
+    label.text = t.replacingOccurrences(of: "…", with: "")
     isHidden = false
     spin.startAnimating()
   }
@@ -895,7 +981,7 @@ final class StatusView: UIView {
 
 /// El menu flotante: tres dedos o ⌃⌥M.
 final class Hud: UIView {
-  enum Action { case close, quit, smaller, bigger, keyboard, capture, mic, camera, stats, paste, secure, key(Int) }
+  enum Action { case close, quit, smaller, bigger, keyboard, capture, mic, camera, saver, stats, paste, secure, key(Int) }
   var onAction: ((Action) -> Void)?
   var capture = true { didSet { captureButton.isSelected = capture } }
   var mic = false {
@@ -910,28 +996,38 @@ final class Hud: UIView {
       cameraButton.configuration?.image = UIImage(systemName: camera ? "video.fill" : "video.slash")
     }
   }
+  var saver = false {
+    didSet {
+      saverButton.isSelected = saver
+      saverButton.configuration?.image = UIImage(systemName: saver ? "leaf.fill" : "leaf")
+    }
+  }
   var keyboard = false { didSet { keyboardButton.isSelected = keyboard } }
   var stats = false { didSet { statsButton.isSelected = stats } }
   var pasteAvailable = false { didSet { pasteButton.isEnabled = pasteAvailable } }
   private lazy var keyboardButton = make("keyboard", "Teclado", .keyboard, toggle: true)
+  private lazy var saverButton = make("leaf", "Ahorro", .saver, toggle: true, spoken: "Modo ahorro")
   private lazy var statsButton = make("chart.bar", "Estadísticas", .stats, toggle: true)
   private lazy var pasteButton = small("Pegar del iPad", .paste)
   private lazy var micButton = make("mic.slash", "Micrófono", .mic, toggle: true)
   private lazy var cameraButton = make("video.slash", "Cámara", .camera, toggle: true)
-  private let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterialDark))
+  /// Liquid Glass en iOS 26; antes, el material oscuro.
+  private let blur: UIVisualEffectView = {
+    if #available(iOS 26.0, *) { return UIVisualEffectView(effect: UIGlassEffect()) }
+    return UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterialDark))
+  }()
   private let scroll = UIScrollView()
   private let stack = UIStackView()
-  private let hint = UILabel()
   private var groups: [[UIButton]] = []
   private var rowWidth: CGFloat = 0
   private var rows: [[UIButton]] = []
   private let inset: CGFloat = 16
   private let gap: CGFloat = 4
-  private lazy var captureButton = make("cursorarrow.rays", "Capturar mouse", .capture, toggle: true)
+  private lazy var captureButton = make("cursorarrow.rays", "Mouse", .capture, toggle: true, spoken: "Capturar mouse")
 
   override init(frame: CGRect) {
     super.init(frame: frame)
-    layer.cornerRadius = 20
+    layer.cornerRadius = 30
     layer.cornerCurve = .continuous
     clipsToBounds = true
     blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -939,9 +1035,9 @@ final class Hud: UIView {
     addSubview(blur)
 
     let main = [
-      make("chevron.up", "Ocultar", .close), make("minus.magnifyingglass", "Reducir escala", .smaller),
-      make("plus.magnifyingglass", "Aumentar escala", .bigger), keyboardButton, captureButton, micButton, cameraButton,
-      statsButton, make("rectangle.portrait.and.arrow.right", "Salir", .quit),
+      make("chevron.up", "Ocultar", .close), make("minus.magnifyingglass", "Alejar", .smaller, spoken: "Reducir escala"),
+      make("plus.magnifyingglass", "Acercar", .bigger, spoken: "Aumentar escala"), keyboardButton, captureButton, micButton, cameraButton,
+      saverButton, statsButton, make("rectangle.portrait.and.arrow.right", "Salir", .quit),
     ]
     let keys: [(String, Action)] = [("Esc", .key(0x29))] + (1...12).map { ("F\($0)", .key(0x39 + $0)) }
     let extra: [(String, Action)] = [
@@ -951,15 +1047,9 @@ final class Hud: UIView {
     groups = [main, keys.map { small($0.0, $0.1) }, extra.map { small($0.0, $0.1) } + [pasteButton]]
     pasteButton.isEnabled = pasteAvailable
 
-    hint.text = "Menú: toca con tres dedos o ⌃⌥M  ·  Ventana flotante: sal de la app  ·Escala: ⌃⌥↑ y ⌃⌥↓  ·  Esc: ⌘."
-    hint.font = .preferredFont(forTextStyle: .footnote)
-    hint.adjustsFontForContentSizeCategory = true
-    hint.textColor = .secondaryLabel
-    hint.textAlignment = .center
-    hint.numberOfLines = 0
     stack.axis = .vertical
     stack.alignment = .center
-    stack.spacing = 8
+    stack.spacing = 10
     stack.translatesAutoresizingMaskIntoConstraints = false
     scroll.contentInsetAdjustmentBehavior = .never
     scroll.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -989,15 +1079,17 @@ final class Hud: UIView {
       let height = row.map { max(44, $0.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height) }.max() ?? 0
       return total + height
     }
-    let hintHeight = hint.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
-    let height = ceil(controlsHeight + CGFloat(rows.count) * stack.spacing + hintHeight) + 2 * inset
+    let height = ceil(controlsHeight + CGFloat(max(0, rows.count - 1)) * stack.spacing) + 2 * inset
     scroll.isScrollEnabled = height > s.height
     if !scroll.isScrollEnabled { scroll.setContentOffset(.zero, animated: false) }
     return CGSize(width: width + 2 * inset, height: min(height, s.height))
   }
 
+  /// Los botones con icono, todos del mismo ancho: una rejilla tranquila.
+  private let iconWidth: CGFloat = 88
+
   private func buttonWidth(_ button: UIButton) -> CGFloat {
-    max(44, ceil(button.intrinsicContentSize.width))
+    button.tag == 1 ? iconWidth : max(44, ceil(button.intrinsicContentSize.width))
   }
 
   private func arrangeRows(in width: CGFloat) {
@@ -1022,9 +1114,6 @@ final class Hud: UIView {
       }
       if !buttons.isEmpty { addRow(buttons) }
     }
-    hint.preferredMaxLayoutWidth = width
-    stack.addArrangedSubview(hint)
-    hint.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
   }
 
   private func addRow(_ buttons: [UIButton]) {
@@ -1036,25 +1125,28 @@ final class Hud: UIView {
     row.widthAnchor.constraint(lessThanOrEqualToConstant: rowWidth).isActive = true
   }
 
-  private func make(_ icon: String, _ title: String, _ a: Action, toggle: Bool = false) -> UIButton {
+  private func make(_ icon: String, _ title: String, _ a: Action, toggle: Bool = false, spoken: String? = nil) -> UIButton {
     var c = UIButton.Configuration.plain()
     c.image = UIImage(systemName: icon)
     c.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 20)
     c.imagePlacement = .top
     c.imagePadding = 6
-    c.attributedTitle = AttributedString(title, attributes: AttributeContainer([.font: UIFont.preferredFont(forTextStyle: .caption1)]))
+    c.attributedTitle = AttributedString(title, attributes: AttributeContainer([.font: roundedFont(.caption1, .semibold)]))
     c.baseForegroundColor = .white
-    c.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10)
+    c.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 4, bottom: 10, trailing: 4)
     let b = UIButton(configuration: c, primaryAction: UIAction { [weak self] _ in self?.onAction?(a) })
     b.isPointerInteractionEnabled = true
+    if let spoken { b.accessibilityLabel = spoken }
+    b.tag = 1
+    b.configuration?.titleLineBreakMode = .byTruncatingTail
     b.titleLabel?.adjustsFontForContentSizeCategory = true
-    b.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+    b.widthAnchor.constraint(equalToConstant: iconWidth).isActive = true
     b.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
     if case .quit = a { b.configuration?.baseForegroundColor = .systemRed }
     if toggle {
       b.configurationUpdateHandler = { b in
-        b.configuration?.background.backgroundColor = b.isSelected ? UIColor.white.withAlphaComponent(0.18) : .clear
-        b.configuration?.background.cornerRadius = 10
+        b.configuration?.background.backgroundColor = b.isSelected ? UIColor.white.withAlphaComponent(0.22) : .clear
+        b.configuration?.background.cornerRadius = 16
         b.accessibilityValue = b.isSelected ? "Activado" : "Desactivado"
       }
     }
@@ -1062,11 +1154,13 @@ final class Hud: UIView {
   }
 
   private func small(_ title: String, _ a: Action) -> UIButton {
-    var c = UIButton.Configuration.gray()
+    var c = UIButton.Configuration.plain()
     c.title = title
+    c.background.backgroundColor = UIColor.white.withAlphaComponent(0.12)
+    c.background.cornerRadius = 12
     c.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { i in
       var o = i
-      o.font = .preferredFont(forTextStyle: .footnote)
+      o.font = roundedFont(.footnote, .medium)
       return o
     }
     c.titleLineBreakMode = .byClipping

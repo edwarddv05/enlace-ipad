@@ -1,35 +1,123 @@
-import { router, Stack } from 'expo-router';
-import { useHeaderHeight } from 'expo-router/react-navigation';
-import { SymbolView, type SFSymbol } from 'expo-symbols';
+import { Host } from '@expo/ui';
+import {
+  Button,
+  Circle,
+  ContentUnavailableView,
+  ContextMenu,
+  HStack,
+  Image,
+  Label,
+  List,
+  Menu,
+  NavigationSplitView,
+  ProgressView,
+  ScrollView,
+  Spacer,
+  Text,
+  Toolbar,
+  ToolbarItem,
+  useNativeState,
+  VStack,
+  ZStack,
+} from '@expo/ui/swift-ui';
+import {
+  accessibilityLabel,
+  background,
+  buttonStyle,
+  containerBackground,
+  controlSize,
+  disabled as off,
+  font,
+  foregroundStyle,
+  frame,
+  glassEffect,
+  labelStyle,
+  lineLimit,
+  listStyle,
+  navigationBarTitleDisplayMode,
+  navigationSplitViewColumnWidth,
+  navigationTitle,
+  opacity,
+  padding,
+  refreshable,
+  scrollContentBackground,
+  symbolEffect,
+  tag,
+  tint,
+} from '@expo/ui/swift-ui/modifiers';
+import { router } from 'expo-router';
+import { type SFSymbol } from 'expo-symbols';
 import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, AppState, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
-import Animated from 'react-native-reanimated';
+import { Alert, AppState, PlatformColor, StyleSheet, useColorScheme, useWindowDimensions, View } from 'react-native';
 
-import type { App } from '../../modules/enlace';
+import Enlace, { type App } from '../../modules/enlace';
 import { errorText, stream } from '../lib/connect';
-import { Ambient, Glass } from '../lib/glass';
-import { Logo } from '../lib/logo';
-import { haptic, Pulse, rise } from '../lib/motion';
-import { type Pc, useStore } from '../lib/store';
-import { type Accent, accent, color, rounded } from '../lib/theme';
-import { disconnect, useWindows } from '../lib/windows';
+import { haptic } from '../lib/motion';
+import { get, type Pc, savePc, useStore } from '../lib/store';
+import { Ambient } from '../lib/glass';
+import { disconnect, forgetCanvas, useWindows } from '../lib/windows';
 
 const edit = (id?: string, pin?: boolean) =>
   router.push({ pathname: '/pc', params: { ...(id ? { id } : {}), ...(pin ? { pin: '1' } : {}) } });
 
-type Item = { key: string; title: string; detail: string; icon: SFSymbol; tone: Accent; onPress: () => void; busy?: boolean };
+/**
+ * La identidad de Enlace: un azul tinta que sale del icono, como la luz de
+ * una pantalla en una habitacion a oscuras; de dia se vuelve azul niebla.
+ */
+const palettes = {
+  dark: { ink: '#07080f', accent: '#4C8DFF' },
+  light: { ink: '#eef0f6', accent: '#1F63E0' },
+};
+const clear = containerBackground('#00000000', 'navigation');
+
+/**
+ * La aurora de Enlace, dibujada por SwiftUI: tres luces de color (indigo,
+ * azul y turquesa, los de las pantallas) sobre un fondo casi negro o casi blanco.
+ */
+const glow = (rgb: string, a: number, x: number, y: number, r: number) =>
+  background({ type: 'radialGradient', colors: [`rgba(${rgb}, ${a})`, `rgba(${rgb}, 0)`], center: { x, y }, startRadius: 0, endRadius: r });
+const auroraGlows = (dark: boolean) => [
+  glow('94, 92, 230', dark ? 0.55 : 0.3, 0.05, 0, 620),
+  glow('10, 132, 255', dark ? 0.45 : 0.26, 0.95, 0.05, 560),
+  glow('48, 176, 199', dark ? 0.32 : 0.22, 0.7, 1, 600),
+  background({ type: 'linearGradient', colors: dark ? ['#0b0c14', '#050507'] : ['#f4f5fb', '#eceef4'], startPoint: { x: 0.5, y: 0 }, endPoint: { x: 0.5, y: 1 } }),
+];
+const aurora = (dark: boolean) => [
+  ...auroraGlows(dark).slice(0, 3),
+  containerBackground(
+    { type: 'linearGradient', colors: dark ? ['#0b0c14', '#050507'] : ['#f4f5fb', '#eceef4'], startPoint: { x: 0.5, y: 0 }, endPoint: { x: 0.5, y: 1 } },
+    'navigation',
+  ),
+];
+type Palette = (typeof palettes)['dark'];
+const usePalette = () => palettes[useColorScheme() === 'light' ? 'light' : 'dark'];
+
+/** Colores del sistema para cada tipo de pantalla: se adaptan solos. */
+const tones = {
+  teal: PlatformColor('systemTeal'),
+  indigo: PlatformColor('systemIndigo'),
+  orange: PlatformColor('systemOrange'),
+  gray: PlatformColor('systemGray'),
+};
+type Tone = keyof typeof tones;
+const SIDEBAR = 280;
+const GAP = 20;
+type Item = { key: string; title: string; icon: SFSymbol; tone: Tone; main?: boolean; onPress: () => void };
+
+const display = (textStyle: 'largeTitle' | 'title2' | 'headline', weight: 'bold' | 'semibold' = 'semibold') => font({ textStyle, weight, design: 'rounded' });
 
 /** Como se presenta cada aplicacion de MoonlightWeb o Apollo. */
 function describe(a: App): Omit<Item, 'key' | 'onPress'> {
-  if (/virtual display/i.test(a.name))
-    return { title: 'Escritorio', detail: 'Todo el PC, a la resolución del iPad', icon: 'macbook.and.ipad', tone: 'desktop' };
-  if (a.name.toLowerCase() === 'desktop')
-    return { title: 'Pantalla del PC', detail: 'La pantalla principal tal como está', icon: 'display', tone: 'monitor' };
+  if (/virtual display/i.test(a.name)) return { title: 'Escritorio', icon: 'macbook.and.ipad', tone: 'teal', main: true };
+  if (a.name.toLowerCase() === 'desktop') return { title: 'Pantalla del PC', icon: 'display', tone: 'teal' };
   const n = /^display (\d+)$/i.exec(a.name);
-  if (n) return { title: `Monitor ${n[1]}`, detail: 'Una pantalla física del PC', icon: 'display.2', tone: 'monitor' };
-  if (/steam|game|juego/i.test(a.name)) return { title: a.name, detail: 'Pantalla completa para juegos', icon: 'gamecontroller.fill', tone: 'game' };
-  return { title: a.name, detail: 'Aplicación', icon: 'app.fill', tone: 'neutral' };
+  if (n) return { title: `Monitor ${n[1]}`, icon: 'display.2', tone: 'teal' };
+  if (/steam|game|juego/i.test(a.name)) return { title: a.name, icon: 'gamecontroller.fill', tone: 'orange' };
+  return { title: a.name, icon: 'app.fill', tone: 'gray' };
 }
+
+/** El nombre del equipo tal como lo da el PC ("EDWARD — MoonlightWeb Host" queda en "EDWARD"). */
+const realName = (pc: Pc) => pc.apps.find((x) => x.hostName)?.hostName.split(/\s+[—–-]\s+/)[0] || pc.url.replace(/^https:\/\//, '');
 
 /** Escritorio primero, luego las demas pantallas, luego juegos. */
 const order = (a: App) => (/virtual display/i.test(a.name) ? 0 : a.name.toLowerCase() === 'desktop' ? 2 : /^display/i.test(a.name) ? 3 : 4);
@@ -37,7 +125,10 @@ const order = (a: App) => (/virtual display/i.test(a.name) ? 0 : a.name.toLowerC
 export default function Home() {
   const { ready, pcs } = useStore();
   const win = useWindows();
-  const [busy, setBusy] = useState<string | null>(null);
+  const c = usePalette();
+  const [busy, setBusy] = useState<{ key: string; pc: Pc; app: App } | null>(null);
+  const [selected, setSelected] = useState<string | undefined>();
+  const [sidebar, setSidebar] = useState(true);
   const running = useRef(false);
   const resume = useRef<{ pc: Pc; app: App } | null>(null);
 
@@ -45,7 +136,7 @@ export default function Home() {
     if (running.current) return;
     running.current = true;
     haptic.tap();
-    setBusy(`${pc.id}/${app.host}/${app.id}`);
+    setBusy({ key: `${pc.id}/${app.host}/${app.id}`, pc, app });
     try {
       const end = await stream(pc, app);
       if (end.reason === 'background') {
@@ -83,219 +174,237 @@ export default function Home() {
     return () => sub.remove();
   }, []);
 
-  const windowsPc = win.hub.state !== 'idle' && win.hub.state !== 'error' ? pcs.find((p) => p.id === win.pcId) : undefined;
-  const column = useColumn();
-  // El hueco de la barra se pone a mano: con el ajuste automatico, al cambiar
-  // de alto el contenido (al volver del modo ventanas) el desplazamiento se
-  // quedaba en 0 y el titulo acababa debajo de la barra de estado.
-  const top = useHeaderHeight();
+  // Tirar hacia abajo (o el menu del PC) vuelve a pedirle sus pantallas: solo
+  // a mano, y sin tocar lo guardado de las ventanas si nada cambio.
+  const refresh = async (pc: Pc) => {
+    if (busy) return;
+    try {
+      const apps = await Enlace.apps(pc.url, pc.transmission ?? 'auto');
+      // Lo guardado ahora, por si el PC cambio o se olvido mientras tanto.
+      const now = get().pcs.find((p) => p.id === pc.id);
+      if (now && JSON.stringify(apps) !== JSON.stringify(now.apps)) {
+        savePc({ ...now, apps });
+        forgetCanvas(pc.id);
+      }
+      haptic.success();
+    } catch (e) {
+      haptic.error();
+      Alert.alert(pc.name, errorText(e));
+    }
+  };
+
+  const { width } = useWindowDimensions();
+  // La barra lateral solo ocupa sitio cuando hay anchura para tenerla al lado.
+  const detail = width - (sidebar && width >= 1000 ? SIDEBAR + 16 : 0);
+  const cols = detail >= 600 ? 3 : 2;
+  const tile = Math.floor((detail - 48 - GAP * (cols - 1)) / cols);
+  const pc = pcs.find((p) => p.id === selected) ?? pcs[0];
+
+  if (ready && pcs.length === 0) {
+    return (
+      <Host style={{ flex: 1 }}>
+        <ContentUnavailableView
+          title="Enlace"
+          systemImage="macbook.and.ipad"
+          actions={<Button label="Añadir PC" systemImage="plus" onPress={() => edit()} modifiers={[buttonStyle('glassProminent'), controlSize('large'), tint(c.accent)]} />}
+          modifiers={[frame({ maxWidth: 10000, maxHeight: 10000 }), ...auroraGlows(c.ink === palettes.dark.ink)]}
+        />
+      </Host>
+    );
+  }
 
   return (
-    <>
+    <View style={{ flex: 1, backgroundColor: c.ink }}>
       <Ambient />
-      <ScrollView
-        style={{ flex: 1 }}
-        contentInsetAdjustmentBehavior="never"
-        scrollIndicatorInsets={{ top }}
-        alwaysBounceVertical={false}
-        contentContainerStyle={[s.page, { paddingTop: top + 4 }]}>
-        <View style={[s.brand, { width: column }]} accessibilityRole="header" accessibilityLabel="Enlace">
-          <Logo size={48} />
-          <Text style={s.brandName}>Enlace</Text>
-        </View>
-        {windowsPc ? <ActiveWindows pc={windowsPc} count={win.hub.open?.length ?? 0} state={win.hub.state} /> : null}
-        {ready && pcs.length === 0 ? <Welcome /> : null}
-        {pcs.map((pc, i) => (
-          <PcBlock key={pc.id} pc={pc} index={i} busy={busy} onOpen={(a) => open(pc, a)} />
-        ))}
-      </ScrollView>
-      <Stack.Toolbar placement="right">
-        <Stack.Toolbar.Button icon="gearshape" accessibilityLabel="Ajustes" onPress={() => router.push('/settings')} />
-        <Stack.Toolbar.Button icon="plus" accessibilityLabel="Añadir PC" onPress={() => edit()} />
-      </Stack.Toolbar>
-    </>
+      <Host style={{ flex: 1 }}>
+        <NavigationSplitView onColumnVisibilityChange={(v) => setSidebar(v !== 'detailOnly')}>
+          <NavigationSplitView.Sidebar>
+            <Toolbar>
+              <List
+                selection={pc ? [pc.id] : []}
+                onSelectionChange={(s) => s[0] !== undefined && setSelected(String(s[0]))}
+                modifiers={[
+                  listStyle('sidebar'),
+                  scrollContentBackground('hidden'),
+                  clear,
+                  tint(c.accent),
+                  navigationTitle('Enlace'),
+                  navigationSplitViewColumnWidth(SIDEBAR),
+                ]}>
+                {pcs.map((p) => (
+                  <Label key={p.id} title={p.name} systemImage="desktopcomputer" modifiers={[tag(p.id)]} />
+                ))}
+              </List>
+              <Toolbar.Content>
+                <ToolbarItem placement="topBarTrailing">
+                  <Button label="Ajustes" systemImage="gearshape" onPress={() => router.push('/settings')} modifiers={[labelStyle('iconOnly')]} />
+                </ToolbarItem>
+                <ToolbarItem placement="topBarTrailing">
+                  <Button label="Añadir PC" systemImage="plus" onPress={() => edit()} modifiers={[labelStyle('iconOnly')]} />
+                </ToolbarItem>
+              </Toolbar.Content>
+            </Toolbar>
+          </NavigationSplitView.Sidebar>
+          <NavigationSplitView.Detail>
+            {pc ? (
+              <PcDetail
+                pc={pc}
+                c={c}
+                cols={cols}
+                tile={tile}
+                busy={busy?.key ?? null}
+                windows={win.pcId === pc.id && win.hub.state !== 'idle' && win.hub.state !== 'error' ? { count: win.hub.open?.length ?? 0, state: win.hub.state } : null}
+                onOpen={(a) => open(pc, a)}
+                onRefresh={() => refresh(pc)}
+              />
+            ) : (
+              <ProgressView />
+            )}
+          </NavigationSplitView.Detail>
+        </NavigationSplitView>
+      </Host>
+      {busy ? <Connecting /> : null}
+    </View>
   );
 }
 
-/** El ancho de la columna de la pagina: la marca, cada PC y sus tarjetas alinean con el. */
-function useColumn() {
-  const { width } = useWindowDimensions();
-  return Math.min(width - 48, 1100);
-}
-
-function PcBlock({ pc, index, busy, onOpen }: { pc: Pc; index: number; busy: string | null; onOpen: (a: App) => void }) {
-  const avail = useColumn();
-  const key = (a: App) => `${pc.id}/${a.host}/${a.id}`;
+/** Las pantallas de un PC: cada una dibujada como lo que es, una pantalla. */
+function PcDetail({
+  pc,
+  c,
+  cols,
+  tile,
+  busy,
+  windows,
+  onOpen,
+  onRefresh,
+}: {
+  pc: Pc;
+  c: Palette;
+  cols: number;
+  tile: number;
+  busy: string | null;
+  windows: { count: number; state: string } | null;
+  onOpen: (a: App) => void;
+  onRefresh: () => Promise<void>;
+}) {
+  const dark = useColorScheme() !== 'light';
   const apps = [...pc.apps].sort((a, b) => order(a) - order(b));
-  const items: Item[] = apps.map((a) => ({ key: key(a), ...describe(a), busy: busy === key(a), onPress: () => onOpen(a) }));
+  const items: Item[] = apps.map((a) => ({ key: `${pc.id}/${a.host}/${a.id}`, ...describe(a), onPress: () => onOpen(a) }));
   // Ventanas va justo despues del escritorio.
-  items.splice(items.length && apps[0] && order(apps[0]) === 0 ? 1 : 0, 0, {
+  items.splice(items[0]?.main ? 1 : 0, 0, {
     key: `${pc.id}/windows`,
     title: 'Ventanas',
-    detail: 'Cada ventana del PC, en su propia ventana del iPad',
     icon: 'rectangle.3.group.fill',
-    tone: 'windows',
+    tone: 'indigo',
     onPress: () => {
       haptic.tap();
       router.push({ pathname: '/windows', params: { id: pc.id } });
     },
   });
-
-  const cols = Math.max(1, Math.min(4, Math.floor((avail + 16) / (250 + 16))));
-  const cell = (avail - 16 * (cols - 1)) / cols;
+  const rows: Item[][] = [];
+  for (let i = 0; i < items.length; i += cols) rows.push(items.slice(i, i + cols));
 
   return (
-    <View style={[s.block, { width: avail }]}>
-      <View style={s.blockHead} accessibilityRole="header">
-        <View style={s.pcGlyph}>
-          <SymbolView name="desktopcomputer" size={20} weight="semibold" tintColor={color.second} />
-        </View>
-        <View style={{ flex: 1, gap: 1 }}>
-          <Text style={s.pcName} numberOfLines={1}>
-            {pc.name}
-          </Text>
-          <Text style={s.address} numberOfLines={1}>
-            {pc.url.replace(/^https:\/\//, '')}
-          </Text>
-        </View>
-        <Glass interactive style={s.round}>
-          <Pressable accessibilityRole="button" accessibilityLabel={`Editar ${pc.name}`} onPress={() => edit(pc.id)} hitSlop={6} style={s.roundHit}>
-            <SymbolView name="ellipsis" size={16} weight="semibold" tintColor={color.label} />
-          </Pressable>
-        </Glass>
-      </View>
-      <View style={s.grid}>
-        {items.map((it, i) => (
-          <Animated.View key={it.key} entering={rise(index * 3 + i)} style={{ width: cell }}>
-            <Tile item={it} disabled={busy !== null && !it.busy} />
-          </Animated.View>
-        ))}
-      </View>
+    <Toolbar>
+      <ScrollView modifiers={[refreshable(onRefresh), ...aurora(dark), navigationBarTitleDisplayMode('inline')]}>
+        <VStack alignment="leading" spacing={28} modifiers={[padding({ top: 8, horizontal: 24, bottom: 40 })]}>
+          <HStack spacing={14}>
+            <Text modifiers={[font({ textStyle: 'largeTitle', weight: 'bold' }), lineLimit(1)]}>{pc.name}</Text>
+            <HStack spacing={7} modifiers={[padding({ horizontal: 14, vertical: 7 }), glassEffect({ glass: { variant: 'regular' }, shape: 'capsule' })]}>
+              <Circle modifiers={[foregroundStyle(PlatformColor('systemGreen')), frame({ width: 8, height: 8 })]} />
+              <Text modifiers={[font({ textStyle: 'subheadline', weight: 'semibold' })]}>{realName(pc)}</Text>
+            </HStack>
+          </HStack>
+          {windows ? <ActiveWindows pc={pc} c={c} {...windows} /> : null}
+          <VStack alignment="leading" spacing={24} modifiers={[frame({ maxWidth: 10000, alignment: 'leading' })]}>
+            {rows.map((row, r) => (
+              <HStack key={r} alignment="top" spacing={GAP}>
+                {row.map((it) => (
+                  <Screen key={it.key} item={it} c={c} width={tile} busy={busy === it.key} dim={busy !== null && busy !== it.key} onEdit={() => edit(pc.id)} />
+                ))}
+              </HStack>
+            ))}
+          </VStack>
+        </VStack>
+      </ScrollView>
+      <Toolbar.Content>
+        <ToolbarItem placement="topBarTrailing">
+          <Menu label={`Opciones de ${pc.name}`} systemImage="ellipsis">
+            <Button label="Editar PC" systemImage="pencil" onPress={() => edit(pc.id)} />
+            <Button label="Actualizar pantallas" systemImage="arrow.clockwise" onPress={onRefresh} />
+          </Menu>
+        </ToolbarItem>
+      </Toolbar.Content>
+    </Toolbar>
+  );
+}
+
+/** Una pantalla del PC con la forma de un monitor (16:10) y su nombre debajo. El escritorio va encendido. */
+function Screen({ item, c, width, busy, dim, onEdit }: { item: Item; c: Palette; width: number; busy: boolean; dim: boolean; onEdit: () => void }) {
+  const lit = !!item.main;
+  const tile = (
+    <Button onPress={item.onPress} modifiers={[buttonStyle('plain'), off(dim || busy), opacity(dim ? 0.4 : 1), accessibilityLabel(item.title)]}>
+      <VStack alignment="leading" spacing={10} modifiers={[frame({ width, alignment: 'leading' })]}>
+        <ZStack
+          modifiers={[
+            frame({ width, height: Math.round((width * 10) / 16) }),
+            glassEffect({ glass: { variant: 'regular', interactive: true, tint: lit ? c.accent : undefined }, shape: 'roundedRectangle', cornerRadius: 24 }),
+          ]}>
+          {busy ? (
+            <ProgressView modifiers={[controlSize('large'), tint(lit ? '#ffffff' : c.accent)]} />
+          ) : (
+            <Image systemName={item.icon} size={40} color={lit ? '#ffffff' : tones[item.tone]} />
+          )}
+        </ZStack>
+        <Text modifiers={[display('headline'), lineLimit(1), padding({ horizontal: 4 })]}>{item.title}</Text>
+      </VStack>
+    </Button>
+  );
+  return (
+    <ContextMenu>
+      <ContextMenu.Items>
+        <Button label={`Abrir ${item.title}`} systemImage="play.fill" onPress={item.onPress} />
+        <Button label="Editar PC" systemImage="pencil" onPress={onEdit} />
+      </ContextMenu.Items>
+      <ContextMenu.Trigger>{tile}</ContextMenu.Trigger>
+    </ContextMenu>
+  );
+}
+
+/** Mientras se abre la transmision; la transmision aparece encima en cuanto esta lista. */
+function Connecting() {
+  // Igual que la pantalla nativa que viene despues (siempre oscura): sin salto.
+  return (
+    <View style={[StyleSheet.absoluteFill, { backgroundColor: '#07080f' }]}>
+      <Host style={{ flex: 1 }} colorScheme="dark">
+        <VStack spacing={18} modifiers={[frame({ maxWidth: 10000, maxHeight: 10000 }), ...auroraGlows(true)]}>
+          <ProgressView modifiers={[controlSize('large'), tint('#ffffff')]} />
+          <Text modifiers={[display('title2'), foregroundStyle('#ffffff')]}>Conectando</Text>
+        </VStack>
+      </Host>
     </View>
   );
 }
 
-function Tile({ item, disabled }: { item: Item; disabled: boolean }) {
-  const a = accent[item.tone];
-  return (
-    <Glass interactive style={s.tile}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`${item.title}. ${item.detail}`}
-        accessibilityState={{ disabled, busy: item.busy }}
-        disabled={disabled || item.busy}
-        onPress={item.onPress}
-        style={[s.tileHit, disabled && { opacity: 0.45 }]}>
-        <View style={[s.glyph, { backgroundColor: a.fg }]}>
-          {item.busy ? <ActivityIndicator color="white" /> : <SymbolView name={item.icon} size={24} weight="semibold" tintColor="white" />}
-        </View>
-        <View style={{ gap: 3 }}>
-          <Text style={s.tileTitle} numberOfLines={1}>
-            {item.title}
-          </Text>
-          <Text style={s.tileDetail} numberOfLines={2}>
-            {item.busy ? 'Conectando…' : item.detail}
-          </Text>
-        </View>
-      </Pressable>
-    </Glass>
-  );
-}
-
 /** El modo ventanas sigue abierto: volver a el o terminarlo desde aqui. */
-function ActiveWindows({ pc, count, state }: { pc: Pc; count: number; state: string }) {
-  const text =
-    state === 'connecting'
-      ? 'Conectando…'
-      : state === 'paused'
-        ? 'En pausa'
-        : count === 1
-          ? '1 ventana abierta en el iPad'
-          : `${count} ventanas abiertas en el iPad`;
+function ActiveWindows({ pc, c, count, state }: { pc: Pc; c: Palette; count: number; state: string }) {
+  const live = useNativeState(state !== 'paused');
+  useEffect(() => {
+    live.set(state !== 'paused');
+  }, [live, state]);
+  const text = state === 'connecting' ? 'Conectando…' : state === 'paused' ? 'En pausa' : count === 1 ? '1 ventana abierta' : `${count} ventanas abiertas`;
   return (
-    <Animated.View entering={rise()} style={s.activeWrap}>
-      <Glass tint={accent.windows.bg} style={s.active}>
-        <Pulse color={accent.windows.fg} size={10} active={state !== 'paused'} />
-        <View style={{ flex: 1, gap: 2 }}>
-          <Text style={s.activeTitle}>Ventanas de {pc.name}</Text>
-          <Text style={s.activeDetail}>{text}</Text>
-        </View>
-        <Pressable accessibilityRole="button" onPress={() => disconnect()} style={s.textButton}>
-          <Text style={[s.textButtonLabel, { color: color.red }]}>Terminar</Text>
-        </Pressable>
-        <Glass interactive tint={accent.windows.fg} style={s.capsule}>
-          <Pressable accessibilityRole="button" onPress={() => router.push({ pathname: '/windows', params: { id: pc.id } })} style={s.capsuleHit}>
-            <Text style={s.capsuleLabel}>Abrir</Text>
-          </Pressable>
-        </Glass>
-      </Glass>
-    </Animated.View>
+    <HStack spacing={16} modifiers={[padding({ all: 18 }), frame({ maxWidth: 10000 }), glassEffect({ glass: { variant: 'regular' }, shape: 'roundedRectangle', cornerRadius: 24 })]}>
+      <Image systemName="rectangle.3.group.fill" size={26} color={tones.indigo} modifiers={[symbolEffect({ effect: 'pulse' }, { isActive: live })]} />
+      <Text modifiers={[display('headline')]}>{text}</Text>
+      <Spacer />
+      <Button label="Terminar" role="destructive" onPress={() => disconnect()} modifiers={[buttonStyle('glass'), controlSize('large')]} />
+      <Button
+        label="Abrir"
+        onPress={() => router.push({ pathname: '/windows', params: { id: pc.id } })}
+        modifiers={[buttonStyle('glassProminent'), controlSize('large'), tint(c.accent)]}
+      />
+    </HStack>
   );
 }
-
-function Welcome() {
-  const steps: { icon: SFSymbol; text: string }[] = [
-    { icon: 'arrow.down.circle.fill', text: 'Instala MoonlightWeb y EnlacePC en el PC.' },
-    { icon: 'number.circle.fill', text: 'Abre MoonlightWeb y anota la dirección y el PIN.' },
-    { icon: 'link.circle.fill', text: 'Añádelo aquí: el iPad queda emparejado.' },
-  ];
-  return (
-    <Animated.View entering={rise()} style={s.welcome}>
-      <Glass style={s.welcomeCard}>
-        <View style={{ marginBottom: 6 }}>
-          <Logo size={84} />
-        </View>
-        <Text style={s.welcomeTitle}>Tu PC, en el iPad</Text>
-        <Text style={s.welcomeText}>El escritorio completo o cada ventana por separado, con mouse, teclado y trackpad.</Text>
-        <View style={s.steps}>
-          {steps.map((st) => (
-            <View key={st.icon} style={s.step}>
-              <SymbolView name={st.icon} size={24} tintColor={color.tint} />
-              <Text style={s.stepText}>{st.text}</Text>
-            </View>
-          ))}
-        </View>
-        <Glass interactive tint={color.tint} style={s.capsule}>
-          <Pressable accessibilityRole="button" onPress={() => edit()} style={[s.capsuleHit, { paddingHorizontal: 28 }]}>
-            <Text style={s.capsuleLabel}>Añadir PC</Text>
-          </Pressable>
-        </Glass>
-      </Glass>
-    </Animated.View>
-  );
-}
-
-const s = StyleSheet.create({
-  page: { paddingTop: 4, paddingBottom: 48, gap: 28, alignItems: 'center', flexGrow: 1 },
-  brand: { flexDirection: 'row', alignItems: 'center', gap: 14, paddingBottom: 4 },
-  brandName: { color: color.label, fontSize: 34, fontWeight: '800', fontFamily: rounded, letterSpacing: 0.2 },
-  block: { gap: 12 },
-  blockHead: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-  pcGlyph: { width: 40, height: 40, borderRadius: 12, borderCurve: 'continuous', backgroundColor: color.fill, alignItems: 'center', justifyContent: 'center' },
-  pcName: { color: color.label, fontSize: 19, fontWeight: '600' },
-  address: { color: color.second, fontSize: 13 },
-  round: { width: 40, height: 40, borderRadius: 20 },
-  roundHit: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 16 },
-  tile: { borderRadius: 30, minHeight: 172 },
-  tileHit: { flex: 1, padding: 18, gap: 16, justifyContent: 'space-between' },
-  glyph: { width: 50, height: 50, borderRadius: 15, borderCurve: 'continuous', alignItems: 'center', justifyContent: 'center' },
-  tileTitle: { color: color.label, fontSize: 19, fontWeight: '700', fontFamily: rounded },
-  tileDetail: { color: color.second, fontSize: 14, lineHeight: 19 },
-  activeWrap: { width: '100%', maxWidth: 1148, paddingHorizontal: 24 },
-  active: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 14, padding: 14, paddingLeft: 20, borderRadius: 28 },
-  activeTitle: { color: color.label, fontSize: 17, fontWeight: '600' },
-  activeDetail: { color: color.second, fontSize: 14 },
-  textButton: { minHeight: 44, paddingHorizontal: 12, justifyContent: 'center' },
-  textButtonLabel: { fontSize: 17, fontWeight: '600' },
-  capsule: { borderRadius: 22, minWidth: 88 },
-  capsuleHit: { minHeight: 44, paddingHorizontal: 20, alignItems: 'center', justifyContent: 'center' },
-  capsuleLabel: { color: 'white', fontSize: 17, fontWeight: '600' },
-  welcome: { flex: 1, justifyContent: 'center', width: '100%', maxWidth: 520, paddingHorizontal: 24 },
-  welcomeCard: { borderRadius: 36, padding: 28, gap: 14, alignItems: 'center' },
-  welcomeTitle: { color: color.label, fontSize: 30, fontWeight: '800', fontFamily: rounded, textAlign: 'center' },
-  welcomeText: { color: color.second, fontSize: 17, lineHeight: 23, textAlign: 'center' },
-  steps: { alignSelf: 'stretch', gap: 2, marginVertical: 8 },
-  step: { flexDirection: 'row', alignItems: 'center', gap: 14, paddingVertical: 10 },
-  stepText: { flex: 1, color: color.label, fontSize: 16, lineHeight: 21 },
-});

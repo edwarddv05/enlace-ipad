@@ -13,6 +13,6 @@ Pod::Spec.new do |s|
   s.source_files = 'EnlaceModule.swift', 'Core/**/*.swift', 'Stream/**/*.swift', 'Windows/**/*.swift'
   # Lo descarga y verifica scripts/webrtc.sh
   s.vendored_frameworks = 'Frameworks/WebRTC.xcframework'
-  s.frameworks = 'VideoToolbox', 'CoreMedia', 'CoreVideo', 'Metal', 'QuartzCore', 'AVFoundation', 'GameController', 'CryptoKit', 'Security'
+  s.frameworks = 'VideoToolbox', 'CoreMedia', 'CoreVideo', 'Metal', 'QuartzCore', 'AVFoundation', 'MediaPlayer', 'GameController', 'CryptoKit', 'Security'
   s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES', 'SWIFT_STRICT_CONCURRENCY' => 'minimal' }
 end

@@ -199,6 +199,34 @@ final class CoreTests: XCTestCase {
     XCTAssertEqual(Keys.completeAccent("´", text: "z", base: "z", upper: false, spacing: "'"), "'z")
   }
 
+  func testSaverWatch() {
+    var w = SaverWatch()
+    var now = 0.0
+    func run(_ bad: Bool, _ seconds: Double) {
+      for _ in 0..<Int(seconds * 2) {
+        now += 500
+        w.tick(bad: bad, nowMs: now)
+      }
+    }
+    run(false, 30)
+    run(true, 2)
+    run(false, 12)
+    XCTAssertFalse(w.on)  // un tropiezo corto no cuenta
+    run(true, 5)
+    XCTAssertTrue(w.on)
+    run(false, 40)
+    XCTAssertTrue(w.on)
+    run(false, 40)
+    XCTAssertFalse(w.on)
+    // Vuelve a fallar enseguida: la siguiente calma tiene que durar el doble.
+    run(true, 5)
+    XCTAssertTrue(w.on)
+    run(false, 100)
+    XCTAssertTrue(w.on)
+    run(false, 40)
+    XCTAssertFalse(w.on)
+  }
+
   func testKeys() throws {
     let a = try XCTUnwrap(Keys.table[0x04]), two = try XCTUnwrap(Keys.table[0x1f]), semi = try XCTUnwrap(Keys.table[0x33])
     let quote = try XCTUnwrap(Keys.table[0x34]), space = try XCTUnwrap(Keys.table[0x2c]), up = try XCTUnwrap(Keys.table[0x52])

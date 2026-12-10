@@ -4,6 +4,9 @@ appId: com.edwarddv05.enlace
     stopApp: true
 - tapOn: "Ajustes"
 - takeScreenshot: 8-ajustes
+- scrollUntilVisible: {element: "Compresión", direction: DOWN, optional: true}
+- takeScreenshot: 8d-ahorro
+- scrollUntilVisible: {element: "Apariencia", direction: UP, optional: true}
 - tapOn: "Oscuro"
 - waitForAnimationToEnd:
     timeout: 3000

@@ -13,6 +13,8 @@ final class WindowVideo: NSObject, RTCDataChannelDelegate {
   private(set) var framed = false
   /// Hilo principal: pedir un cuadro clave al PC.
   var askKey: (() -> Void)?
+  /// Hilo principal: se perdieron estos cuadros.
+  var onLost: ((Int) -> Void)?
   /// Hilo principal: llego el primer cuadro.
   var onFirstFrame: (() -> Void)?
 
@@ -22,6 +24,7 @@ final class WindowVideo: NSObject, RTCDataChannelDelegate {
   private var gate = FrameGate()
   private let decoder = Decoder()
   private var dropsSeen = 0
+  private var lostSeen = 0
 
   init?(id: Int64, channel: RTCDataChannel) {
     guard let r = CanvasRenderer() else { return nil }
@@ -77,6 +80,12 @@ final class WindowVideo: NSObject, RTCDataChannelDelegate {
       do { try decoder.decode(f.data, key: f.key) } catch {
         gate.broken()
       }
+    }
+    let lost = gate.lost + assembler.dropped
+    if lost > lostSeen {
+      let n = lost - lostSeen
+      lostSeen = lost
+      DispatchQueue.main.async { [weak self] in self?.onLost?(n) }
     }
     askIfNeeded()
   }

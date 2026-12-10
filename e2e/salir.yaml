@@ -5,6 +5,7 @@ appId: com.edwarddv05.enlace
 - tapOn: {text: "Añadir PC", index: 0}
 - tapOn: "Dirección.*"
 - inputText: "localhost:8443"
+- tapOn: "Siguiente"
 - tapOn: "PIN.*"
 - inputText: "1234"
 - tapOn: "Emparejar"

@@ -115,6 +115,7 @@ async def ws(r):
     pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
     vid = pc.createDataChannel('video', negotiated=True, id=0, ordered=True, maxPacketLifeTime=500)
     inp = pc.createDataChannel('input', negotiated=True, id=2, ordered=True)
+    mot = pc.createDataChannel('motion', negotiated=True, id=9, ordered=False, maxRetransmits=0)
     win = pc.createDataChannel('windows', negotiated=True, id=8, ordered=True)
     pc.addTrack(AudioStreamTrack())
     frames = {'key': True, 'id': 0}
@@ -129,6 +130,11 @@ async def ws(r):
         if t in ('linkstats', 'ping'):
             if st['counts'][t] % 10 == 1: log('msg', m)
         else: log('msg', m)
+
+    @mot.on('message')
+    def moved(m):
+        st['counts']['motion'] = st['counts'].get('motion', 0) + 1
+        if st['counts']['motion'] % 20 == 1: log('mouse', m)
 
     # Modo ventanas: hace de EnlacePC. El lienzo es el cuadro de prueba (256x256).
     wins = {101: {'id': 101, 'title': 'Claude', 'app': 'Claude', 'exe': 'claude.exe'},
@@ -214,6 +220,7 @@ async def ws(r):
         while vid.readyState != 'open' or inp.readyState != 'open': await asyncio.sleep(.05)
         log('OK canales abiertos')
         inp.send(json.dumps({'type': 'clipboardcaps', 'available': True}))
+        inp.send(json.dumps({'type': 'enlacecaps', 'motion': 9, 'link': True}))
         inp.send(json.dumps({'type': 'windowscaps', 'available': True, 'channel': 8}))
         t0 = time.time()
         tick = 0

@@ -1,7 +1,7 @@
 import { Alert, Platform } from 'react-native';
 
 import Enlace, { type App, type End } from '../../modules/enlace';
-import { get, type Pc, update } from './store';
+import { get, type Pc, type Settings, update } from './store';
 
 export const errorCode = (e: unknown) => String((e as { code?: unknown })?.code ?? '');
 export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -43,14 +43,29 @@ export async function probe() {
   return p;
 }
 
-export async function stream(pc: Pc, app: App): Promise<End> {
-  const s = get().settings;
+/**
+ * Los ajustes de una conexion. El color y la nitidez solo se eligen al
+ * conectar: los del modo ahorro cuentan si esta puesto en Siempre.
+ */
+export async function quality(s: Settings) {
+  const always = s.saver.mode === 'always';
   // En automatico, solo por hardware: por software no llegaria a 60 fps.
   let chroma444 = s.color === '444';
-  if (s.color === 'auto') {
+  if (always && s.saver.color === '420') chroma444 = false;
+  else if (s.color === 'auto') {
     const p = await probe();
     chroma444 = p.ok && p.hardware;
   }
+  return {
+    chroma444,
+    scale: always ? Math.min(s.saver.windowScale, s.windowScale) : s.windowScale,
+    saver: { mode: s.saver.mode, kbps: s.saver.mbps * 1000, fps: s.saver.fps, qp: s.saver.qp, audioKbps: s.saver.audio },
+  };
+}
+
+export async function stream(pc: Pc, app: App): Promise<End> {
+  const s = get().settings;
+  const { chroma444, saver } = await quality(s);
   return Enlace.start({
     url: pc.url,
     hostId: pc.hostId,
@@ -66,5 +81,6 @@ export async function stream(pc: Pc, app: App): Promise<End> {
     sensitivity: s.sensitivity,
     naturalScroll: s.naturalScroll,
     stats: s.stats,
+    saver,
   });
 }

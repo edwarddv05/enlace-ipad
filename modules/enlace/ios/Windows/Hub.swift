@@ -15,6 +15,7 @@ struct WindowsOptions {
   var scale: Int
   var naturalScroll: Bool
   var sensitivity: Double
+  var saver = SaverOptions()
 }
 
 /// Donde esta una ventana del PC en el lienzo (pixeles) y lo que tiene encima.
@@ -50,6 +51,8 @@ final class WindowsHub {
   /// El video propio de cada ventana que lo tiene.
   private(set) var videos: [Int64: WindowVideo] = [:]
   private var session: StreamSession?
+  /// Lo elegido en el boton del modo ahorro: sigue tras una reconexion.
+  private var saverChoice: Bool?
   private var views: [Int64: Weak] = [:]
   private var listing: [[String: Any]] = []
   private var wantList = false
@@ -104,7 +107,7 @@ final class WindowsHub {
     let c = StreamConfig(
       host: o.host, hostOs: o.hostOs, hostId: o.hostId, appId: o.appId, quitDesktopOnExit: true,
       width: Ventanas.canvasW, height: Ventanas.canvasH, fps: fps, kbps: o.kbps, chroma444: o.chroma444, tcpOnly: o.tcpOnly,
-      windows: true)
+      windows: true, saver: o.saver)
     let s = StreamSession(api: api, config: c, renderer: renderer)
     s.onState = { [weak self, weak s] m in
       guard let self, s === self.session else { return }
@@ -122,6 +125,10 @@ final class WindowsHub {
       guard let self, s === self.session else { return }
       self.windowsSaid(m)
     }
+    s.onSaver = { [weak self, weak s] _, _ in
+      guard let self, s === self.session else { return }
+      self.announce()
+    }
     s.onEnd = { [weak self, weak s] reason, message in
       guard let self, let s, s === self.session else { return }
       self.ended(reason, message)
@@ -133,6 +140,8 @@ final class WindowsHub {
     renderer.start()
     input.hostUsesCommand = o.hostOs == "macos"
     input.send = { [weak s] in s?.send($0) }
+    input.motionReady = { [weak s] in s?.motionReady ?? false }
+    input.motion = { [weak s] in s?.transmitMotion($0) }
     set("connecting", "Conectando con el PC…")
     s.start()
   }
@@ -154,6 +163,7 @@ final class WindowsHub {
     layouts = [:]
     endVideos()
     if !quiet {
+      saverChoice = nil
       set("idle", "")
       closeAllScenes()
     }
@@ -244,6 +254,8 @@ final class WindowsHub {
 
   func announce(reason: String = "") {
     var body: [String: Any] = ["state": state, "message": message, "reason": reason, "open": Array(views.keys).map { NSNumber(value: $0) }]
+    body["saver"] = session?.saving ?? false
+    body["saverSupported"] = session?.saverSupported ?? false
     if let o = options { body["url"] = o.url; body["host"] = o.host }
     emit?("onWindowsState", body)
   }
@@ -252,6 +264,9 @@ final class WindowsHub {
 
   private func hostSaid(_ m: [String: Any]) {
     switch m["type"] as? String {
+    case "enlacecaps":
+      if let saverChoice { session?.setSaver(saverChoice) }
+      announce()
     case "windowscaps": capsSeen = m["available"] as? Bool == true
     case "clipboardcaps":
       let canInjectCommand = m["pasteModifier"] as? String == "meta"
@@ -316,6 +331,7 @@ final class WindowsHub {
         guard let self, let v, self.videos[id] === v else { return }
         self.session?.sendWindows(["op": "keyframe", "id": NSNumber(value: id)])
       }
+      v.onLost = { [weak self] in self?.session?.windowLost($0) }
       v.onFirstFrame = { [weak self] in self?.views[id]?.vc?.videoChanged() }
       videos[id] = v
       views[id]?.vc?.videoChanged()
@@ -360,6 +376,12 @@ final class WindowsHub {
     guard ready else { return }
     listing = []
     session?.sendWindows(["op": "list", "thumbs": thumbs])
+  }
+
+  func setSaver(_ on: Bool) {
+    saverChoice = on
+    session?.setSaver(on)
+    announce()
   }
 
   func apps() { session?.sendWindows(["op": "apps"]) }
