@@ -90,6 +90,16 @@ enum Keys {
   static let maskVk = 0xe8
   static func isModifier(_ u: Int) -> Bool { (0xe0...0xe7).contains(u) }
 
+  /// La tecla de funcion que sale de la fila de numeros: 1…9 y 0 son F1…F10,
+  /// y las dos siguientes (- y =) F11 y F12. nil si la tecla no es de esa fila.
+  static func function(_ usage: Int) -> Int? {
+    switch usage {
+    case 0x1e...0x27: return 0x3a + usage - 0x1e
+    case 0x2d, 0x2e: return 0x44 + usage - 0x2d
+    default: return nil
+    }
+  }
+
   struct Typed: Equatable {
     var char: String?
     var nonUs = false

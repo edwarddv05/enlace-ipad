@@ -265,6 +265,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     var lines: [String] = []
     if !pinchLog.isEmpty { lines.append("[Enlace] pellizcos: " + pinchLog.joined(separator: " | ")) }
     if !input.bracketLog.isEmpty { lines.append("[Enlace] corchetes: " + input.bracketLog.joined(separator: " | ")) }
+    if !input.globeLog.isEmpty { lines.append("[Enlace] globo: " + input.globeLog.joined(separator: " | ")) }
     if !lines.isEmpty {
       let api = session.api
       Task { await api.log(lines) }
@@ -458,7 +459,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
 
   private var shortcutsDown = Set<Int>()
 
-  private func keyDown(_ u: Int, _ text: String, unmodified: String? = nil) {
+  private func keyDown(_ u: Int, _ text: String, unmodified: String? = nil, globe: Bool = false) {
     pendingDown.removeValue(forKey: u)?.cancel()
     pendingUp.remove(u)
     if session.open, unmodified != nil, input.isHeld(u) {
@@ -469,7 +470,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
       shortcutsDown.insert(u)
       return
     }
-    if hud.isHidden || soft.isFirstResponder || Keys.isModifier(u) { input.down(u, text: text, unmodified: unmodified) }
+    if hud.isHidden || soft.isFirstResponder || Keys.isModifier(u) { input.down(u, text: text, unmodified: unmodified, globe: globe) }
     if !hud.isHidden && u == 0x29 { toggleHud() }
   }
 
@@ -486,16 +487,21 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
     for p in set {
       guard let k = p.key else { continue }
       let u = k.keyCode.rawValue
+      let globe = Input.globe(k.modifierFlags)
+      if down, globe || Keys.table[u] == nil {
+        // Sin decir que tecla es si es una conocida.
+        input.noteGlobe("uikit \(Keys.table[u] == nil ? String(format: "0x%02x", u) : "tecla") marcas 0x\(String(k.modifierFlags.rawValue, radix: 16))")
+      }
       guard Keys.table[u] != nil else { continue }
       rest.remove(p)
       if down {
         uikitDown.insert(u)
         // Tras un acento en espera el caracter ya viene compuesto (á): ese no
         // es el de la tecla y no se guarda.
-        if !Keys.isModifier(u), !input.accentPending {
+        if !Keys.isModifier(u), !input.accentPending, !globe {
           lastChars[charSlot(u)] = (k.characters, k.charactersIgnoringModifiers)
         }
-        keyDown(u, k.characters, unmodified: k.charactersIgnoringModifiers)
+        keyDown(u, k.characters, unmodified: k.charactersIgnoringModifiers, globe: globe)
       } else {
         keyUp(u)
       }
@@ -513,7 +519,10 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate,
         if down { self.input.toggleCaps() }
         return
       }
-      guard Keys.table[u] != nil else { return }
+      guard Keys.table[u] != nil else {
+        if down { self.input.noteGlobe(String(format: "teclado 0x%02x", u)) }
+        return
+      }
       if !down {
         if self.uikitDown.contains(u) { return }
         if self.pendingDown[u] != nil {

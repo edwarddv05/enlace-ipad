@@ -99,13 +99,52 @@ final class Input {
     return s.isEmpty ? "vacio" : s.unicodeScalars.map { String(format: "U+%04X", $0.value) }.joined(separator: ",")
   }
 
+  /// El globo del teclado dentro de los modificadores de UIKit. Apple no lo
+  /// documenta: si iPadOS no lo marca, queda Control+Option.
+  static func globe(_ f: UIKeyModifierFlags) -> Bool { f.rawValue & (1 << 23) != 0 }
+
+  /// Diagnostico del globo: que entrega iPadOS al pulsarlo. Solo teclas que
+  /// la app no conoce o marcas de mas, nunca lo que se escribe.
+  private(set) var globeLog: [String] = []
+
+  func noteGlobe(_ s: String) {
+    guard globeLog.count < 12, !globeLog.contains(s) else { return }
+    globeLog.append(s)
+  }
+
+  /// F1 a F12 con Control+Option: al PC le llega la tecla sola (o con Mayus).
+  private func functionTap(_ usage: Int) {
+    let was = held.filter { Keys.ctrl.contains($0.usage) || Keys.alt.contains($0.usage) }
+    mask()
+    was.reversed().forEach { up($0.usage) }
+    tap(usage)
+    was.forEach { down($0.usage, text: "") }
+  }
+
   /// Pulsacion fisica. false = atajo de la app, no va al PC.
-  func down(_ usage: Int, text: String, unmodified: String? = nil) {
+  func down(_ usage: Int, text: String, unmodified: String? = nil, globe: Bool = false) {
     guard let k = Keys.table[usage], !isHeld(usage), !swallow.contains(usage) else {
       noteBracket(usage, "ignorada (ya pulsada o tragada)")
       return
     }
     let m = mods
+    if let f = Keys.function(usage), let key = Keys.table[f] {
+      if globe {
+        pendingAccent = nil
+        // Guardada con su uso fisico: se suelta al soltar el numero.
+        let msg = message(key, Keys.Typed())
+        held.append((usage, msg))
+        press(msg, m)
+        startRepeat(usage)
+        return
+      }
+      if m.ctrl && m.alt && !m.meta {
+        pendingAccent = nil
+        stopRepeat()
+        swallow.insert(usage)
+        return functionTap(f)
+      }
+    }
     // unmodified solo falta cuando llega por GameController (UIKit no aviso a tiempo).
     let via = unmodified == nil ? "red" : "uikit"
     // iPadOS entrega pulsaciones de Bloq Mayus que nadie hizo: solo cuenta

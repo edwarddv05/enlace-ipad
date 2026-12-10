@@ -496,9 +496,9 @@ final class WindowsHub {
 
   // MARK: - Teclado
 
-  func keyDown(_ u: Int, _ text: String, unmodified: String?) {
+  func keyDown(_ u: Int, _ text: String, unmodified: String?, globe: Bool) {
     guard connected, ready, !input.isHeld(u) else { return }
-    input.down(u, text: text, unmodified: unmodified)
+    input.down(u, text: text, unmodified: unmodified, globe: globe)
   }
 
   func keyUp(_ u: Int) { input.up(u) }

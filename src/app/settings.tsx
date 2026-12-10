@@ -220,6 +220,7 @@ export default function SettingsScreen() {
           <Section title="Teclado" footer={<Text>El menú de la transmisión también se abre con un toque de tres dedos.</Text>}>
             <Shortcut keys="⌃⌥M" what="Abrir el menú" />
             <Shortcut keys="⌃⌥↑ ⌃⌥↓" what="Escala del PC" />
+            <Shortcut keys="⌃⌥ + número" what="F1 a F10; con − y =, F11 y F12" />
             <Shortcut keys="⌘." what="Esc" />
             <Shortcut keys="⌥ + letra" what="Alt; con números escribe @, #…" />
             <Shortcut keys="⌘C ⌘V" what="Copiar y pegar con el PC" />

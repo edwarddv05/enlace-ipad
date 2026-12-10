@@ -593,7 +593,7 @@ final class PcWindowViewController: UIViewController, UIGestureRecognizerDelegat
       hub.focus(id)
       if down {
         showBar(false)
-        hub.keyDown(u, k.characters, unmodified: k.charactersIgnoringModifiers)
+        hub.keyDown(u, k.characters, unmodified: k.charactersIgnoringModifiers, globe: Input.globe(k.modifierFlags))
       } else {
         hub.keyUp(u)
       }

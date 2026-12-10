@@ -256,5 +256,11 @@ final class CoreTests: XCTestCase {
     XCTAssertEqual(Keys.table[0x62]?.vk, 0x60)
     XCTAssertEqual(Keys.table[0x45]?.code, "F12")
     XCTAssertEqual(Keys.table[0x68]?.vk, 0x7c)
+    // La fila de numeros como F1…F12; las demas teclas no.
+    let row = Array(0x1e...0x27) + [0x2d, 0x2e]
+    XCTAssertEqual(row.map { Keys.function($0).flatMap { Keys.table[$0]?.code } }, (1...12).map { "F\($0)" })
+    XCTAssertNil(Keys.function(0x04))
+    XCTAssertNil(Keys.function(0x2f))
+    XCTAssertNil(Keys.function(0x59))
   }
 }
