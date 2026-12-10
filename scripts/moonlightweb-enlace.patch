@@ -1153,7 +1153,7 @@ index 65eb067..8251028 100644
              const int timeoutMs = refineSoon ? refineTimeoutMs : idleTimeoutMs;
  
 diff --git a/backend/native-host/src/platform/windows/WindowsSession.cpp b/backend/native-host/src/platform/windows/WindowsSession.cpp
-index 51698c2..06cddc2 100644
+index 51698c2..5277af8 100644
 --- a/backend/native-host/src/platform/windows/WindowsSession.cpp
 +++ b/backend/native-host/src/platform/windows/WindowsSession.cpp
 @@ -19,6 +19,7 @@
@@ -1345,7 +1345,7 @@ index 51698c2..06cddc2 100644
 +                if (m_SentSinceMs == 0) m_SentSinceMs = nowMs;
 +                if (const int64_t span = nowMs - m_SentSinceMs; span >= 500) {
 +                    const int kbps = static_cast<int>(m_SentBytes * 8 / span);
-+                    m_SentPeakKbps = std::max(kbps, m_SentPeakKbps * 85 / 100);
++                    m_SentPeakKbps = (std::max)(kbps, m_SentPeakKbps * 85 / 100);
 +                    m_SentBytes = 0;
 +                    m_SentSinceMs = nowMs;
 +                    governor.noteSent(m_SentPeakKbps);
@@ -1935,7 +1935,7 @@ index 928e7d7..930694d 100644
  
      switch (read.kind) {
 diff --git a/backend/src/streaming/DataChannelRelay.cpp b/backend/src/streaming/DataChannelRelay.cpp
-index 426b2ad..7cc850f 100644
+index 426b2ad..4b5fa46 100644
 --- a/backend/src/streaming/DataChannelRelay.cpp
 +++ b/backend/src/streaming/DataChannelRelay.cpp
 @@ -17,8 +17,25 @@
@@ -2527,7 +2527,7 @@ index 426b2ad..7cc850f 100644
 +void DataChannelRelay::onMotionButton(const QJsonObject& m)
 +{
 +    if (m["e"].toDouble(0) != m_MotionRun) return;
-+    m_MotionButtons = std::max(m_MotionButtons, m["b"].toDouble(0));
++    m_MotionButtons = (std::max)(m_MotionButtons, m["b"].toDouble(0));
 +    if (m_MotionWaiting.isEmpty() || m_MotionWaiting["b"].toDouble(0) > m_MotionButtons) return;
 +    const QJsonObject next = m_MotionWaiting;
 +    m_MotionWaiting = {};
