@@ -8,7 +8,8 @@ appId: com.edwarddv05.enlace
 - tapOn: "Siguiente"
 - tapOn: "PIN.*"
 - inputText: "1234"
-- tapOn: "Emparejar"
+- tapOn: {text: "Emparejar", retryTapIfNoChange: true}
+- runFlow: {when: {visible: "Emparejar"}, commands: [{tapOn: {text: "Emparejar", optional: true}}]}
 - extendedWaitUntil: {visible: "Escritorio.*", timeout: 20000}
 - tapOn: "Escritorio.*"
 - extendedWaitUntil: {visible: "Salir", timeout: 40000}

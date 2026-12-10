@@ -9,7 +9,8 @@ appId: com.edwarddv05.enlace
 - tapOn: "PIN.*"
 - inputText: "1234"
 - takeScreenshot: 2-formulario
-- tapOn: "Emparejar"
+- tapOn: {text: "Emparejar", retryTapIfNoChange: true}
+- runFlow: {when: {visible: "Emparejar"}, commands: [{tapOn: {text: "Emparejar", optional: true}}]}
 - extendedWaitUntil:
     visible: "Escritorio.*"
     timeout: 20000
