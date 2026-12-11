@@ -47,6 +47,7 @@
         }
       ],
       "./plugins/withPcWindows",
+      "./plugins/withBashPodScripts",
       [
         "expo-build-properties",
         {
