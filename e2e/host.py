@@ -20,6 +20,10 @@ KEY = ec.generate_private_key(ec.SECP256R1())
 SPKI = KEY.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
 OTHER = ec.generate_private_key(ec.SECP256R1())  # tras QUIT, un impostor
 HOST, UUID, PIN = 'host-de-prueba', 'moonlightweb-native-host', '1234'
+# Donde escucha. Por defecto localhost (el CI confía en su certificado como raíz);
+# en x86sim, la IP de la red local, para aprobar el certificado por su huella.
+ADDR = os.environ.get('E2E_ADDR', '127.0.0.1')
+ORIGIN = 'https://' + ('localhost' if ADDR == '127.0.0.1' else ADDR) + ':8443'
 COOKIE = secrets.token_hex(8)
 st = {'client': None, 'nonces': {}, 'counts': {}}
 
@@ -48,7 +52,7 @@ def verify(sig, m):
 def authed(r, what):
     ok = r.cookies.get('mw') == COOKIE
     log('OK' if ok else 'FALLO', 'cookie en', what)
-    if r.headers.get('Origin') != 'https://localhost:8443': log('FALLO Origin', r.headers.get('Origin'))
+    if r.headers.get('Origin') != ORIGIN: log('FALLO Origin', r.headers.get('Origin'))
     return ok
 
 
@@ -272,4 +276,4 @@ app.add_routes([
     web.post('/api/logs/client', clientlog), web.get('/ws', ws)])
 c = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
 c.load_cert_chain('cert.pem', 'key.pem')
-web.run_app(app, host='127.0.0.1', port=8443, ssl_context=c, print=None)
+web.run_app(app, host=ADDR, port=8443, ssl_context=c, print=None)

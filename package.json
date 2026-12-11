@@ -36,7 +36,8 @@
     "start": "expo start",
     "typecheck": "tsc --noEmit",
     "prebuild": "expo prebuild -p ios --clean",
-    "lint": "expo lint"
+    "lint": "expo lint",
+    "ipad": "bash scripts/ipad.sh"
   },
   "private": true
 }
