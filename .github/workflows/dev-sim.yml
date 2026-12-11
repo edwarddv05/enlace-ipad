@@ -1,0 +1,40 @@
+# La app de desarrollo para el simulador: Debug con expo-dev-client. No lleva
+# el JavaScript dentro: lo pide a Metro (npx expo start), así que los cambios
+# de src/ se ven al guardar. Solo hace falta otra compilación al cambiar el
+# código nativo (modules/, plugins/, app.json o las dependencias).
+name: dev-sim
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: bash scripts/webrtc.sh
+      - run: npx expo prebuild -p ios --no-install
+        env:
+          CI: 1
+          EXPO_NO_TELEMETRY: 1
+      - run: pod install
+        working-directory: ios
+      - name: Compilar Debug para el simulador
+        run: |
+          W=$(ls -d ios/*.xcworkspace | head -1)
+          xcodebuild -workspace "$W" -scheme "$(basename "$W" .xcworkspace)" -configuration Debug -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath build ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO \
+            build > build.log 2>&1 || { grep -E "error:|fatal|BUILD FAILED" build.log | sort -u | head -60; tail -30 build.log; exit 1; }
+          cd build/Build/Products/Debug-iphonesimulator && ditto -c -k --keepParent Enlace.app "$GITHUB_WORKSPACE/Enlace-dev-sim.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Enlace-dev-sim
+          path: Enlace-dev-sim.zip
+          retention-days: 14
+          compression-level: 0
